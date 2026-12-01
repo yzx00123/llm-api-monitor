@@ -4,6 +4,23 @@
 
 ![tech](https://img.shields.io/badge/Electron-33-47848F) ![react](https://img.shields.io/badge/React-18-61DAFB) ![ts](https://img.shields.io/badge/TypeScript-5-3178C6)
 
+[![release](https://img.shields.io/github/v/release/yzx00123/llm-api-monitor?label=%E4%B8%8B%E8%BD%BD&color=2ea44f)](https://github.com/yzx00123/llm-api-monitor/releases/latest) ![platform](https://img.shields.io/badge/platform-Windows-0078D4) ![license](https://img.shields.io/badge/license-MIT-blue)
+
+<p align="center">
+  <img src="docs/screenshots/01-dashboard.png" width="900" alt="仪表盘：所有厂商的密钥实时状态">
+</p>
+
+## 为什么做这个
+
+手里攒了十几家厂商的 API Key（官方的、中转的、白嫖额度的、公司报销的），每次想知道「哪把还能用、哪家今天慢、这月花了多少」都要挨个登录后台点一遍。这个工具把这些事变成：**打开窗口，一眼看完**。
+
+- 每把密钥的真实往返延迟、是否掉线、余额还剩多少，全在一个屏幕上，5 秒 ~ 24 小时自己定轮询间隔
+- 探测请求只有 `hi` + `max_tokens=1`，一年探测费也就几分钱；被 429 限流会自动退避，不误报、不给厂商添压
+- 账单页按天算每家花了多少（从余额变化反推，跨厂商通用），能导出 CSV
+- 不想手动去后台翻？小米 MiMo / 阿里云百炼这类「只给累计值」的接口，帮你把控制台历史账单、免费额度逐模型拉回本地
+- 密钥一多，还得挨个塞进 Claude Code / Codex / Cursor 的配置文件 —— 一键写入 19 个 Agent，只改自己那一条、保留别人的注释
+
+
 ## 功能
 
 - **实时监测**：按可配置间隔（5 秒 ~ 24 小时，含自定义）轮询各厂商 API，每次只发 `hi` + `max_tokens=1` 的极简请求，既测真实往返延迟又把探测成本压到最低
@@ -36,6 +53,33 @@
 | 供应商 | 内置供应商展示 + 自定义供应商增删改查（完整字段表单） |
 | 账单 | 按天消费报表：折线图 / 柱状图 / 树状图、厂商明细表、token 用量（全厂商，按天 × 厂商）、MiMo 控制台账户级用量、**阿里云百炼免费额度（按模型）**、CSV 导出 |
 | 设置 | 常规 / 外观 / 监测 / 延迟 / 使用说明 / 关于，含告警通知、托盘后台与 CSV 导出开关 |
+
+### 仪表盘
+
+所有厂商、所有密钥一屏看完：在线/延迟/余额/认证状态，429 限流的密钥标「限流 HH:MM」并自动退避。
+
+![仪表盘](docs/screenshots/01-dashboard.png)
+
+### 消费账单
+
+按天反推每家厂商的真实花费（余额变化），折线 / 柱状 / 树状三种图、厂商明细、token 用量、MiMo 控制台账户级用量、百炼免费额度。
+
+![消费账单](docs/screenshots/03-bills.png)
+
+### 密钥管理与延迟测试
+
+批量粘贴或 JSON/CSV 文件导入，自动实测归属厂商；延迟测试可以单独打某一把 key、某个模型，看首字时间与总耗时。
+
+<p align="center">
+  <img src="docs/screenshots/02-keys.png" width="49%" alt="密钥管理">
+  <img src="docs/screenshots/05-latency.png" width="49%" alt="延迟测试">
+</p>
+
+### 导出到 Agent
+
+把任意一把密钥一键写进 Claude Code / Codex / Gemini CLI / Cursor / OpenClaw / DeepSeek Harness 等 19 个 AI 编码工具。写入前给你看完整文件内容，写入后回读校验，只改自己那一条、保留别人的配置与注释。
+
+![导出到 Agent](docs/screenshots/06-agent-export.png)
 
 ## 运行
 
