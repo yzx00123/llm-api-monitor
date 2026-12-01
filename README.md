@@ -82,16 +82,28 @@ src/
 │   ├── index.ts     # 入口 + IPC 路由
 │   ├── monitor.ts   # 监测引擎（限并发、防重入、余额查询）
 │   ├── mimo.ts      # 小米 MiMo 控制台会话（按账号隔离）
+│   ├── mimoBill.ts  # 小米 MiMo 控制台账单（HMAC 签名接口）
+│   ├── bailianQuota.ts # 阿里云百炼免费额度
+│   ├── report.ts    # 账单 / token 用量报表与 CSV 导出
 │   ├── agentExport.ts # 导出到 Agent：安装检测 / 预演 / 写入 / 回读校验
 │   ├── providers.ts # 内置厂商注册表
 │   └── store.ts     # electron-store 持久化（账本走 gzip）
 ├── preload/         # contextBridge 安全桥接
 └── renderer/        # React 仪表盘
-    └── src/components/
-        ├── Dashboard.tsx        # 状态卡片网格
-        ├── ProviderCard.tsx     # 单卡片（React.memo）
-        ├── KeyManager.tsx       # 密钥导入/管理
-        └── ProviderManager.tsx  # 自定义供应商管理
+    └── src/
+        ├── App.tsx              # 壳：标签页、顶部状态栏
+        ├── lib/parseKeyFile.ts  # 密钥文件解析（纯函数，40 个用例自测）
+        └── components/
+            ├── Dashboard.tsx        # 状态卡片网格
+            ├── ProviderCard.tsx     # 单卡片（React.memo）
+            ├── KeyManager.tsx       # 密钥导入/管理
+            ├── ProviderManager.tsx  # 自定义供应商管理
+            ├── MimoBillPanel.tsx    # 小米账单面板（按账号分组）
+            ├── BailianQuotaPanel.tsx # 百炼免费额度面板
+            ├── Report.tsx           # 账单报表页
+            ├── LatencyTest.tsx      # 延迟测试页
+            ├── Settings.tsx         # 设置页
+            └── AgentExportModal.tsx # 导出到 Agent 的弹窗
 ```
 
 ## 设计说明
@@ -109,6 +121,25 @@ src/
 - Azure OpenAI / AWS Bedrock 的签名认证暂未支持
 
 ## 更新日志
+
+### v1.5.6
+
+这一版是**全面审计版**：把主进程、渲染层、IPC 契约、账单/报表口径、导出与发布脚本全部过了一遍，修掉 70 项问题（6 项高危、16 项中危、其余低危），并用 CDP 驱动真实界面跑了 83 项功能回归。重点项目：
+
+- 修复（高危）：**删除密钥后历史余额样本的 keyIndex 没有重排**。删掉第 0 把密钥后，原来第 1 把密钥的采样会落在 `pid#0` 的旧序列里，报表拿去差分就把「别人的钱」算成当天消费。新增 `reindexBalanceHistory()`，删除/整表保存密钥时同步重排（账号级 `keyIndex=-1` 不动）。
+- 修复（高危）：**老账单（≤1.5.4，没有账号字段）重复入账**。合并键加了账号字段后，老行的键是 `d|m|k|`、新行是 `d|m|k|<accountId>`，永远不相等，同一笔账单会进两份、总额翻倍。现在导入时先用空账号键顶掉旧行。
+- 修复（高危）：**MiMo 控制台会话按账号分离的三处漏洞**。①短路分支直接返回 200 余额而不校验这把 key 是否属于该账号，连错号后重试会被永久当成「已连好」；②`clearSessionCookies` 只清 `xiaomimimo` 域，`account.xiaomi.com` 的 SSO cookie 还在，第二次点「连接控制台」会被自动登回上一个账号；③账单签名缓存是模块级单槽，多账号导入时账号 B 会拿账号 A 的签名，导致误报登录过期。现在分别补了归属复核、全分区清 cookie、按账号分桶签名。
+- 修复（高危）：**多账号 MiMo 用量差分串账**。token 采样本来没有账号维度，多个控制台账号交错采样时差分出来的用量/金额会凭空多出来或钳成 0。现在采样、持久化、报表三处都带 `accountId`，按账号分序列各自差分后相加。
+- 修复：小米账单导入健壮性（单月失败不毁整表、`code!=0` 不静默成功、`ph` 轮询替代固定 1200ms 等待、页面加载超时与登录过期的文案分开、并发点导入有 in-flight 守卫）。
+- 修复：余额/用量采样节流只在成功时记满窗口（失败 15~30 秒后重试，不再白等 60~90 秒）；同一个控制台账号的多把密钥共用一次余额请求；孤儿会话猜错账号时不写它的余额。
+- 修复：欠费判定正则过宽（裸 `credit`、宽松 `quota…exceeded`）导致非 429 也误判「没钱」；瞬态失败不再覆盖「余额不足」状态、也不再误发「已恢复」通知。
+- 修复：anthropic 协议的 URL 拼接三处不一致（`/v1` 双拼），统一到 `anthropicBase()`；模型列表超时文案从「20s」改成实际的 12s。
+- 修复：测延迟页的 token 消耗现在计入账本；`stopAll` 会作废在途轮次，in-flight 期间指定密钥的检测请求不再被丢掉。
+- 修复：Agent 导出 —— Kimi CLI / MiniMax CLI 用错了协议（应为 anthropic）、DSH 凭证 YAML 手拼会在密钥含特殊字符时拼坏、JSONC 手术台在行尾注释/尾逗号场景会拼出非法 JSON、`verifyAgentConfig` 对 JSON 目标什么都不校验、备份只备一次导致覆盖用户原始配置。
+- 修复：`push-via-api.mjs` 遇到删除/重命名会静默拼错远端 tree（现在明示不支持并退出 2）；发布脚本的版本号正则、changelog 匹配边界、上传失败半途、release 列表只取第一页等。
+- 修复：渲染层一批交互问题（供应商编辑时 key 被静默忽略、MiMo 连接失败无提示、批量识别无 try/catch 会永久卡「识别中」、报表读取失败伪装成「没有消费」、延迟测试失败显示 0ms、统计卡加载中显示 0.00、订阅回调 `removeAllListeners` 误摘同频道其他订阅者、配置路径硬编码成 dev 目录、设置保存失败无回滚等）。
+- 修复：账本文件损坏时不再「读到空 → 下次 flush 覆盖」永久丢账（坏文件改名为 `.corrupt-<ts>` 保留）；`migrateMimoSessions` 留下的空 `keySuffixes` 僵尸会话会在启动时补拉/清理。
+- 新增：仓库内留下可复跑的审计与回归脚本 —— `scripts/audit-config-data.mjs`（配置一致性）、`scripts/audit-ipc-contract.mjs`（IPC 三方契约）、`scripts/cdp.mjs`（CDP 驱动器）、`scripts/func-test-stage1/2/3.mjs`（界面回归 83 项）。加上原有的 `scripts/test-keyfile-import.ts`（40 项）、`scripts/check-agent-export.mjs`（19 个 Agent × 协议矩阵 × JSONC 边界）。
 
 ### v1.5.5
 

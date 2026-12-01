@@ -91,7 +91,16 @@ async function call(method, apiPath, body) {
     body: body ? JSON.stringify(body) : undefined,
   })
   const text = await res.text()
-  const json = text ? JSON.parse(text) : null
+  // 网关报错时可能返回 HTML/纯文本，直接 JSON.parse 会抛 SyntaxError，
+  // 把真正的状态码和错误信息盖掉（C43）。
+  let json = null
+  if (text) {
+    try {
+      json = JSON.parse(text)
+    } catch {
+      json = null
+    }
+  }
   if (!res.ok) throw new Error(`${method} ${apiPath} → ${res.status}: ${json?.message ?? text.slice(0, 200)}`)
   return json
 }
@@ -116,13 +125,29 @@ async function main() {
     .find((l) => l.startsWith('tree '))
     .slice(5)
     .trim()
-  const changed = git(['diff', '--name-only', parent, 'HEAD'])
+  // 这个脚本用「父提交 tree + 改动文件的新 blob」重建 tree，删除/重命名都要额外写
+  // 非 blob 条目（或省略路径），比现在的实现复杂且容易把远端 tree 弄坏；遇到就直接
+  // 明说推不了，别让它在 rev-parse 那里抛一句看不懂的 fatal。
+  const changes = git(['diff', '--name-status', parent, 'HEAD'])
     .split(/\r?\n/)
     .filter(Boolean)
+    .map((line) => {
+      const parts = line.split('\t')
+      return { status: (parts[0] ?? '').charAt(0), file: parts.slice(1).join('\t') }
+    })
+  const changed = changes.map((item) => item.file)
+  const unsupported = changes.filter((item) => ['D', 'R', 'C', 'T'].includes(item.status))
 
   console.log(`仓库 ${owner}/${repo}`)
   console.log(`本地 HEAD ${localShort}（${changed.length} 个文件改动）`)
-  for (const file of changed) console.log(`  · ${file}`)
+  for (const item of changes) console.log(`  · [${item.status}] ${item.file}`)
+  if (unsupported.length > 0) {
+    const labels = { D: '删除', R: '重命名', C: '复制', T: '类型变更' }
+    console.error('✗ 这个脚本不支持含删除/重命名的提交，无法安全重建远端 tree:')
+    for (const item of unsupported) console.error(`  · ${labels[item.status] ?? item.status} ${item.file}`)
+    console.error('  请改用本机凭据执行 `git push`（或用 gh）推送这次提交。')
+    process.exit(2)
+  }
   if (DRY) {
     console.log('--dry-run：只演练，不写远端')
     return

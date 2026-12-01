@@ -1,9 +1,12 @@
 {
   "name": "llm-api-monitor",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "description": "LLM API Real-time Monitor",
   "author": "yzx00123",
   "main": "./out/main/index.js",
+  "engines": {
+    "node": ">=20.11"
+  },
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build && node scripts/postbuild.mjs",
@@ -13,7 +16,7 @@
     "release": "node scripts/release-github.mjs",
     "push:api": "node scripts/push-via-api.mjs",
     "check:agent": "node scripts/check-agent-export.mjs",
-    "ship": "npm run build && npm run dist && npm run release"
+    "ship": "npm run dist && npm run release"
   },
   "dependencies": {
     "electron-store": "^8.2.0",

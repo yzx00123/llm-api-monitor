@@ -117,6 +117,8 @@ export interface BalanceSample {
 export interface UsageSample {
   t: number
   providerId: string
+  /** 账号级钱包所属的控制台账号 id（MiMo userId）。多账号的累计值必须分序列记账。 */
+  accountId?: string
   totalToken: number
   inputToken: number
   outputToken: number
@@ -287,6 +289,24 @@ let historyLoaded = false
 /** 本次进程是否从主配置里接管了老流水（迁移完要把配置里那三坨大数组删掉）。 */
 let legacyHistoryPending = false
 
+/**
+ * 账本文件读不出来时先留档，再重建。
+ *
+ * 旧行为是 catch 里只打一行日志、当成空账本继续跑，然后下一次 flush 直接把坏文件
+ * 覆盖掉——历史消费记录永久消失（C27）。改名保留后至少还能人工抢救。
+ */
+function backupHistoryFile(reason: string): void {
+  try {
+    const file = historyPath()
+    if (!existsSync(file)) return
+    const backup = `${file}.${reason}-${Date.now()}`
+    renameSync(file, backup)
+    console.warn(`[history] 旧账本已保留为 ${backup}`)
+  } catch (err) {
+    console.error('[history] 备份旧账本失败:', err)
+  }
+}
+
 function ensureHistoryLoaded(): void {
   if (historyLoaded) return
   historyLoaded = true
@@ -302,9 +322,11 @@ function ensureHistoryLoaded(): void {
         return
       }
       console.warn('[history] unknown format, rebuilding:', parsed.v)
+      backupHistoryFile('unknown')
     }
   } catch (err) {
     console.error('[history] load failed, starting empty:', err)
+    backupHistoryFile('corrupt')
   }
   // 没有独立账本文件（或格式不认识）：从主配置里接管老数据。
   balanceCache = store.get('balanceHistory', [])
@@ -403,7 +425,12 @@ export function getUsageHistory(): UsageSample[] {
 /** 追加一条累计用量样本；累计值没变时不重复记录。 */
 export function appendUsageSample(sample: UsageSample): void {
   const rows = getUsageHistory()
-  const last = findLast(rows, (row) => row.providerId === sample.providerId)
+  // 只跟「同一账号」的上一条比：多个 MiMo 控制台账号各有各的累计值，拿 A 账号的
+  // 样本去和 B 账号比会把 B 的正常采样当成重复丢掉（A6）。
+  const last = findLast(
+    rows,
+    (row) => row.providerId === sample.providerId && (row.accountId ?? '') === (sample.accountId ?? '')
+  )
   if (
     last &&
     last.totalToken === sample.totalToken &&
@@ -500,15 +527,26 @@ const store = new Store<StoreSchema>({
   },
 })
 
-/** 已经弹过「余额不足」提醒的密钥 statusKey 列表（持久化，重启不重复弹）。 */
-export function getBrokeAlerted(): string[] {
-  return store.get('brokeAlerted', [])
+/**
+ * 配置文件的真实落盘路径（设置页「配置存储位置」用）。
+ *
+ * 以前界面上硬编码 `%APPDATA%\Electron\...`：只有开发时（Electron 运行时）才对，
+ * 打包后 productName 是 llm-api-monitor，实际路径在 `%APPDATA%\llm-api-monitor\`，
+ * 用户照着去找是空的（C18）。直接问 electron-store 拿真相。
+ */
+export function getConfigFilePath(): string {
+  return store.path
 }
 
-/** 记住某密钥已经弹过没钱提醒（只在真正弹出通知后调用）。 */
-export function addBrokeAlerted(id: string): void {
-  const list = store.get('brokeAlerted', [])
-  if (!list.includes(id)) store.set('brokeAlerted', [...list, id])
+/**
+ * 已经弹过「余额不足」提醒的密钥 statusKey 列表（持久化，重启不重复弹）。
+ *
+ * 注：从 v1.4 起「余额不足/余额恢复」一律不弹通知（用户明确要求，见 index.ts
+ * handleAlert），所以这个列表只有清理没有写入——保留读取是为了把老版本写下的
+ * 过期数据清干净（C30）。
+ */
+export function getBrokeAlerted(): string[] {
+  return store.get('brokeAlerted', [])
 }
 
 /** 充值恢复（refilled）后解除记忆，下次再没钱才会重新提醒。 */
@@ -523,6 +561,19 @@ export function getApiKeys(): Record<string, string[]> {
 
 export function setApiKeys(keys: Record<string, string[]>): void {
   store.set('apiKeys', keys)
+  // 渲染层删 key 走的是整表替换（不走 removeApiKey），这里统一兜底清理孤儿标签：
+  // 只保留仍然存在的 key 的标签，避免删掉的 key 把标签永久留在配置里（C23）。
+  const alive = new Set<string>()
+  for (const list of Object.values(keys)) for (const k of list) alive.add(k)
+  const labels = store.get('keyLabels', {})
+  let dirty = false
+  for (const k of Object.keys(labels)) {
+    if (!alive.has(k)) {
+      delete labels[k]
+      dirty = true
+    }
+  }
+  if (dirty) store.set('keyLabels', labels)
 }
 
 export function getKeyLabels(): Record<string, string> {
@@ -566,14 +617,16 @@ export function removeMimoSession(accountId: string): void {
 
 /**
  * 这把密钥（尾 6 位）属于哪个控制台账号。
- * 先认「这次登录明确点的尾号」（boundBy），再按账号名下的 key 尾号列表匹配；
+ * 先按账号名下的 key 尾号列表匹配（那是控制台自己报的归属，最可靠），再退回
+ * 「这次登录明确点的尾号」（boundBy）——boundBy 只记录点击意图，登错号时会指向
+ * 并不拥有这把 key 的账号，先按它匹配会把余额/免登录短路都算到错误账号头上。
  * 老版本迁移过来的会话没有列表，只能退回 boundBy。
  */
 export function findMimoSessionBySuffix(suffix: string): MimoSession | undefined {
   const list = getMimoSessions()
   return (
-    list.find((s) => s.boundBy === suffix) ??
-    list.find((s) => s.keySuffixes.includes(suffix))
+    list.find((s) => s.keySuffixes.includes(suffix)) ??
+    list.find((s) => s.boundBy === suffix)
   )
 }
 
@@ -625,7 +678,17 @@ export function addApiKey(providerId: string, keys: string[]): void {
 export function removeApiKey(providerId: string, keyIndex: number): void {
   const current = store.get('apiKeys', {})
   const keys = current[providerId] || []
+  // 标签是按完整 key 字符串存的：删掉 key 却不删标签，重新导入同一把 key 会
+  // 带出上一次的旧标签，且 keyLabels 里留下永远匹配不上的孤儿项（C23）。
+  const removedKey = keys[keyIndex]
   keys.splice(keyIndex, 1)
+  if (removedKey) {
+    const labels = store.get('keyLabels', {})
+    if (removedKey in labels) {
+      delete labels[removedKey]
+      store.set('keyLabels', labels)
+    }
+  }
   if (keys.length === 0) {
     delete current[providerId]
   } else {
@@ -661,12 +724,66 @@ export function removeApiKey(providerId: string, keyIndex: number): void {
   }
 }
 
+/**
+ * 按 key 字符串整体重排历史余额样本的 keyIndex。
+ *
+ * `monitor:setKeys`（渲染层删 key 的真实路径）是整表替换 apiKeys，删掉中间一把后
+ * 后面的索引整体前移——若不同步重排，旧样本会被算到「另一把 key」的钱包头上，
+ * 报表里凭空多出消费（与 removeApiKey 里的逐索引重排同语义，但按字符串匹配，
+ * 任意增删改序都正确）。被删 key 的样本直接丢弃，保证每条 `pid#index` 序列
+ * 自始至终只属于同一把 key。keyIndex=-1（账号级钱包）不受影响。
+ */
+export function reindexBalanceHistory(
+  prevKeys: Record<string, string[]>,
+  newKeys: Record<string, string[]>
+): void {
+  const rows = getBalanceHistory()
+  let changed = false
+  const kept: BalanceSample[] = []
+  for (const row of rows) {
+    if (row.keyIndex < 0) {
+      kept.push(row)
+      continue
+    }
+    const prevList = prevKeys[row.providerId]
+    if (!prevList) {
+      // 该供应商不在旧表里（历史残留），没有可对照的 key 字符串，原样保留。
+      kept.push(row)
+      continue
+    }
+    const oldKey = prevList[row.keyIndex]
+    if (oldKey === undefined) {
+      // 越界样本（陈年脏数据），丢弃。
+      changed = true
+      continue
+    }
+    const newIdx = (newKeys[row.providerId] ?? []).indexOf(oldKey)
+    if (newIdx === row.keyIndex) {
+      kept.push(row)
+      continue
+    }
+    changed = true
+    if (newIdx >= 0) {
+      kept.push({ ...row, keyIndex: newIdx })
+    }
+    // newIdx < 0：这把 key 已被删除，样本随之丢弃。
+  }
+  if (changed) {
+    balanceCache = kept
+    scheduleSampleFlush()
+  }
+}
+
 export function getCustomProviders(): CustomProvider[] {
   return store.get('customProviders', [])
 }
 
 export function addCustomProvider(provider: Omit<CustomProvider, 'createdAt' | 'updatedAt'>): CustomProvider {
   const providers = store.get('customProviders', [])
+  // id 撞车会让两张卡片指向同一份配置（改一个另一个跟着变），这里直接拒绝（C28）。
+  if (providers.some((p) => p.id === provider.id)) {
+    throw new Error(`供应商 id 已存在：${provider.id}`)
+  }
   const newProvider: CustomProvider = {
     ...provider,
     createdAt: Date.now(),
@@ -692,8 +809,41 @@ export function deleteCustomProvider(id: string): void {
   const filtered = providers.filter((p) => p.id !== id)
   store.set('customProviders', filtered)
   const keys = store.get('apiKeys', {})
+  const removed = keys[id] ?? []
   delete keys[id]
   store.set('apiKeys', keys)
+
+  // 删供应商要连它的标签、余额/用量样本、探测消耗一起清（C29）：留着既不匹配任何
+  // 卡片，又会被账单页当成真实消费算进去。
+  if (removed.length > 0) {
+    const labels = store.get('keyLabels', {})
+    let labelsDirty = false
+    for (const k of removed) {
+      if (k in labels) {
+        delete labels[k]
+        labelsDirty = true
+      }
+    }
+    if (labelsDirty) store.set('keyLabels', labels)
+  }
+
+  const rows = getBalanceHistory()
+  const kept = rows.filter((r) => r.providerId !== id)
+  if (kept.length !== rows.length) {
+    balanceCache = kept
+    scheduleSampleFlush()
+  }
+  const usageRows = getUsageHistory()
+  const usageKept = usageRows.filter((r) => r.providerId !== id)
+  if (usageKept.length !== usageRows.length) {
+    usageCache = usageKept
+    scheduleSampleFlush()
+  }
+  const probe = getProbeUsage()
+  if (probe[id]) {
+    delete probe[id]
+    scheduleSampleFlush()
+  }
 }
 
 export type AppSettings = {

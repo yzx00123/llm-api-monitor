@@ -72,7 +72,9 @@ function useThrottledStatus(throttleMs: number = 300) {
     }
   }, [flush])
 
-  return snapshot as typeof snapshot & { setStatuses: typeof setStatuses; setStatusesWithoutThrottle: (s: Record<string, ProviderStatus>) => void }
+  // 这里曾把返回值 cast 成带 setStatuses / setStatusesWithoutThrottle 的类型，但这两个
+  // 成员从来没有被任何调用方用过（死 cast，C22），cast 只会掩盖真实类型。
+  return snapshot
 }
 
 /** Stable empty object — a fresh `{}` every render breaks memoized children. */
@@ -89,6 +91,7 @@ export default function App() {
   const [keyLabels, setKeyLabels] = useState<Record<string, string>>({})
   const throttled = useThrottledStatus()
   const [showOnboarding, setShowOnboarding] = useState(false)
+  const [initError, setInitError] = useState('')
   const [autoStart, setAutoStart] = useState(true)
   const [theme, setTheme] = useState<ThemeMode>('system')
   const [customPick, setCustomPick] = useState(false)
@@ -123,6 +126,8 @@ export default function App() {
       if (!(settings as { onboarded?: boolean }).onboarded) {
         setShowOnboarding(true)
       }
+    }).catch((err: unknown) => {
+      setInitError(err instanceof Error ? err.message : String(err))
     })
   }, [])
 
@@ -304,6 +309,13 @@ export default function App() {
       <main
         className={`main${view === 'settings' || view === 'providers' || view === 'report' ? ' main-wide' : ''}`}
       >
+        {/* 初始化四个 IPC 之一失败时，以前整个页面停在空白：界面永远拿不到密钥数、
+            也不会提示（C21）。这里明确告诉用户并建议重启。 */}
+        {initError && (
+          <div className="error-msg" style={{ marginBottom: 12 }}>
+            加载配置失败：{initError}（可尝试重启软件）
+          </div>
+        )}
         {_viewId === 'dashboard' ? (
           <Dashboard providers={providers} keys={keys} labels={keyLabels} statuses={throttled.latest ?? EMPTY_STATUS} onCheckNow={handleCheckNow} onLabelChange={handleKeyLabelChange} monitoring={monitoring} />
         ) : _viewId === 'keys' ? (

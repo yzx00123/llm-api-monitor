@@ -13,13 +13,14 @@ import {
 import { join } from 'path'
 import { writeFileSync, readFileSync, existsSync, mkdirSync, copyFileSync } from 'fs'
 import { homedir } from 'os'
-import { PROVIDERS, detectProvider } from './providers'
+import { PROVIDERS } from './providers'
 import { monitorEngine, MonitorEngine, ProviderStatus, StatusAlert } from './monitor'
-import { openMimoLoginWindow } from './mimo'
+import { openMimoLoginWindow, backfillMimoSessionKeySuffixes } from './mimo'
 import { getFreeQuota, logoutBailian, openBailianLogin } from './bailianQuota'
 import {
   getApiKeys,
   setApiKeys,
+  reindexBalanceHistory,
   addApiKey,
   removeApiKey,
   getKeyLabels,
@@ -40,6 +41,7 @@ import {
   getMimoSessions,
   getMimoBill,
   saveMimoBill,
+  getConfigFilePath,
   type StoredMimoBillRow,
 } from './store'
 import { fetchMimoBills } from './mimoBill'
@@ -575,6 +577,9 @@ ipcMain.handle('monitor:setKeyLabel', (_event, key: string, label: string) => {
 
 ipcMain.handle('monitor:setKeys', (_event, keys: Record<string, string[]>) => {
   const prev = getApiKeys()
+  // 删 key 的真实路径：历史余额样本按 key 字符串整体重排，避免旧样本被算到
+  // 前移后的另一把 key 头上（报表凭空多出消费）。
+  reindexBalanceHistory(prev, keys)
   setApiKeys(keys)
   for (const [pid, ks] of Object.entries(keys)) {
     const prevList = prev[pid] ?? []
@@ -640,12 +645,22 @@ ipcMain.handle('monitor:getSettings', () => {
 })
 
 ipcMain.handle('monitor:updateSettings', (_event, updates: any) => {
-  updateSettings(updates)
-  // Propagate interval changes to the running engine — previously only the
-  // store was updated, so changing the interval did nothing until restart.
-  if (typeof updates?.intervalMs === 'number') {
-    monitorEngine.setConfig({ intervalMs: updates.intervalMs })
+  // 间隔先过校验再落盘+应用：NaN/0/负数以前会被原样写进配置并塞给引擎（C26）。
+  if (updates && typeof updates === 'object' && 'intervalMs' in updates) {
+    const ms = sanitizeIntervalMs(updates.intervalMs)
+    if (ms === null) {
+      const rest = { ...updates }
+      delete rest.intervalMs
+      if (Object.keys(rest).length === 0) return false
+      updateSettings(rest)
+      return true
+    }
+    updates = { ...updates, intervalMs: ms }
+    updateSettings(updates)
+    monitorEngine.setConfig({ intervalMs: ms })
+    return true
   }
+  updateSettings(updates)
   return true
 })
 
@@ -653,8 +668,22 @@ ipcMain.handle('monitor:getStatuses', () => {
   return sanitizeStatuses(monitorEngine.getStatuses())
 })
 
+/** 轮询间隔合法区间：1 秒 ~ 24 小时。以前 NaN / 0 会原样塞进引擎的定时器（C26）。 */
+const MIN_INTERVAL_MS = 1_000
+const MAX_INTERVAL_MS = 24 * 60 * 60 * 1000
+
+function sanitizeIntervalMs(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return Math.min(MAX_INTERVAL_MS, Math.max(MIN_INTERVAL_MS, Math.round(n)))
+}
+
 ipcMain.handle('monitor:setInterval', (_event, intervalMs: number) => {
-  monitorEngine.setConfig({ intervalMs })
+  const ms = sanitizeIntervalMs(intervalMs)
+  if (ms === null) return false
+  // 落盘：以前只改引擎不存配置，重启后又回到旧间隔（C26）。
+  updateSettings({ intervalMs: ms })
+  monitorEngine.setConfig({ intervalMs: ms })
   return true
 })
 
@@ -889,7 +918,10 @@ ipcMain.handle('mimo:getBills', () => {
   return { ok: true, importedAt: bill?.importedAt ?? null, ...summarizeMimoBill(bill?.rows ?? []) }
 })
 
-ipcMain.handle('mimo:importBills', async (_event, months?: number) => {
+// 导入期间重复点击/并发 IPC 直接挡掉：多份导入同时改 merged 会互相覆盖。
+let mimoBillsImporting = false
+
+async function importBillsImpl(months?: number) {
   // 余额/账单都挂在「控制台账号」上：把每条已登录会话都拉一遍，按账号分开落账，
   // 不再只取最后一个会话（用户实测：连了 7002，7001 的账单就永远拉不到）。
   const sessions = getMimoSessions()
@@ -916,6 +948,14 @@ ipcMain.handle('mimo:importBills', async (_event, months?: number) => {
     fetched += result.rows.length
     if (result.months.length > monthsReport.length) monthsReport = result.months
     for (const row of result.rows) {
+      // ≤1.5.4 的老行没有 a（账号）字段，合并键带空账号，与新行 `…|accountId`
+      // 永不相等 → 同一笔账单重复入账、totalCost 翻倍。同 d|m|k 的老行就是这把
+      // key（一把 key 只属于一个账号）名下的同一笔账单，直接用带账号的新行顶掉。
+      // k 为空时不顶（无法区分账号，宁可保守保留）。
+      if (row.apiKey) {
+        const legacyKey = `${row.date}|${row.model}|${row.apiKey}|`
+        if (merged.has(legacyKey)) merged.delete(legacyKey)
+      }
       merged.set(`${row.date}|${row.model}|${row.apiKey}|${sess.accountId}`, {
         d: row.date,
         m: row.model,
@@ -940,6 +980,18 @@ ipcMain.handle('mimo:importBills', async (_event, months?: number) => {
     importedAt: Date.now(),
     ...(errors.length > 0 ? { partial: true, error: errors.join('；') } : {}),
     ...summarizeMimoBill(rows),
+  }
+}
+
+ipcMain.handle('mimo:importBills', async (_event, months?: number) => {
+  if (mimoBillsImporting) {
+    return { ok: false, error: '账单正在导入中，请稍候再试' }
+  }
+  mimoBillsImporting = true
+  try {
+    return await importBillsImpl(months)
+  } finally {
+    mimoBillsImporting = false
   }
 })
 
@@ -983,6 +1035,15 @@ ipcMain.handle('app:copyText', (_event, text: string) => {
   return true
 })
 
+/** 配置文件真实路径（设置页显示用，避免界面硬编码路径）。 */
+ipcMain.handle('app:getConfigPath', () => {
+  try {
+    return getConfigFilePath()
+  } catch {
+    return ''
+  }
+})
+
 /** Save a text snippet as a file chosen by the user. */
 ipcMain.handle('app:saveTextFile', async (_event, opts: { defaultName: string; content: string }) => {
   const win = mainWindow ?? undefined
@@ -1014,6 +1075,10 @@ app.whenReady().then(() => {
   if (!isPrimaryInstance) return
   // 老版本只有一条全局 MiMo cookie：升级后迁成「按账号」的会话，别让用户重登。
   migrateMimoSessions()
+  // 迁移来的会话没有 key 归属：后台补一次，补不上（登录已失效）就清掉僵尸会话。
+  void backfillMimoSessionKeySuffixes().catch((err: unknown) => {
+    console.error('[mimo] 补齐会话 key 归属失败:', err)
+  })
   // 账本立刻迁到独立的 gzip 文件：老配置里那三坨大数组（余额/用量/探测流水）
   // 会被一次性搬走，主配置从几百 KB 回到几 KB，用户下次看配置也不会被流水刷屏。
   syncFlushSamples()

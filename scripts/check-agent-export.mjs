@@ -23,6 +23,14 @@ const HOME = join(ROOT, 'home')
 const APPDATA = join(ROOT, 'appdata')
 // 产物放在仓库里，才能让 node 从 node_modules 解析 external 的 yaml（CJS 包塞进 ESM bundle 会炸）
 const BUNDLE = join(REPO, '.agent-check-bundle.mjs')
+// 断言失败也要清掉中间产物，不然仓库里会一直躺着一个 .agent-check-bundle.mjs（C44）。
+process.on('exit', () => {
+  try {
+    rmSync(BUNDLE, { force: true })
+  } catch {
+    /* 清理失败不影响结论 */
+  }
+})
 
 // ── 1. 编译被测模块（它只依赖 fs/os/path/yaml，可以直接在 Node 里跑） ──
 rmSync(ROOT, { recursive: true, force: true })
@@ -43,7 +51,7 @@ process.env.USERPROFILE = HOME
 process.env.HOME = HOME
 process.env.APPDATA = APPDATA
 const mod = await import(`file://${BUNDLE.replace(/\\/g, '/')}?t=${Date.now()}`)
-const { AGENT_TARGETS, detectAgentTargets, planAgentExport, applyAgentExport } = mod
+const { AGENT_TARGETS, detectAgentTargets, planAgentExport, applyAgentExport, verifyAgentConfig } = mod
 
 const expand = (tpl) => {
   let out = tpl
@@ -201,8 +209,19 @@ const planOf = (target, profile, path) => {
 
 const targetRows = []
 const infoById = new Map(detected.map((t) => [t.id, t]))
+/**
+ * 按目标声明的协议挑一把「协议对得上」的密钥。
+ * 以前除了 gemini 一律喂 Moonshot 的 OpenAI 密钥：kimiCode / minimaxCode 这类只认
+ * Anthropic 协议的目标，是靠 ANTHROPIC_COMPAT 兜底才通过的，等于没测到真实路径（C45）。
+ */
+const pickProfileFor = (spec) => {
+  const want = spec.protocol ?? 'openai'
+  if (want === 'gemini') return PROFILES[4]
+  if (want === 'anthropic') return PROFILES[5]
+  return PROFILES[1]
+}
 for (const spec of AGENT_TARGETS.concat([{ id: 'custom', label: '自定义 JSON', format: 'json', path: '(自定义)' }])) {
-  const profile = spec.id === 'gemini' ? PROFILES[4] : PROFILES[1] // Gemini 用 Gemini 密钥，其余先按 OpenAI 密钥试
+  const profile = pickProfileFor(spec) // 按目标声明的协议挑密钥，不再一律喂 OpenAI 密钥
   const opts = planOf(spec.id, profile, spec.id === 'custom' ? customPath : undefined)
   const plan = planAgentExport(opts)
   const row = {
@@ -294,6 +313,69 @@ for (const target of ['claudeCode', 'codex', 'gemini']) {
   }
 }
 
+// ── 5.5 JSONC 手术台边界用例（mimoDesktop 的 provider 保注释写入） ──
+// 这里专治 B12：空根对象、没有 provider 键、provider 是空对象、最后一项行尾带
+// 注释、带尾逗号……以前这些形状会拼出坏 JSONC，而且是「先写盘后校验」。
+console.log('\n=== JSONC 手术台边界用例 ===')
+const mimoSpec = AGENT_TARGETS.find((t) => t.id === 'mimoDesktop')
+const mimoPath = expand(mimoSpec.path)
+mkdirSync(dirname(mimoPath), { recursive: true })
+const MIMO_PROFILE = PROFILES[1]
+const jsoncCases = [
+  {
+    name: '空根对象 {}',
+    raw: '{}',
+    expectKeep: [],
+  },
+  {
+    name: '根对象无 provider',
+    raw: '{\n  "theme": "dark",\n  "user-probe": 1\n}\n',
+    expectKeep: ['theme', 'user-probe'],
+  },
+  {
+    name: 'provider 是空对象',
+    raw: '{\n  "provider": {}\n}\n',
+    expectKeep: ['provider'],
+  },
+  {
+    name: 'provider 最后一项行尾带 // 注释',
+    raw: '{\n  "provider": {\n    "other": {\n      "apiKey": "user-probe"\n    } // 这是我的注释\n  }\n}\n',
+    expectKeep: ['// 这是我的注释', 'user-probe'],
+  },
+  {
+    name: 'provider 带尾逗号 + 块注释',
+    raw: '{\n  "provider": {\n    /* 旧配置 */\n    "other": { "apiKey": "user-probe" },\n  }\n}\n',
+    expectKeep: ['/* 旧配置 */', 'user-probe'],
+  },
+  {
+    name: '已有 llm-monitor 条目（覆盖写）',
+    raw: '{\n  "provider": {\n    "llm-monitor": {\n      "npm": "old-package"\n    },\n    "other": { "apiKey": "user-probe" }\n  }\n}\n',
+    expectKeep: ['user-probe', '"npm"'],
+  },
+]
+let jsoncIdx = 0
+for (const c of jsoncCases) {
+  jsoncIdx += 1
+  // mimoDesktop 的路径由 spec 决定（opts.path 只对 custom 生效），所以直接写它的真实路径。
+  writeFileSync(mimoPath, c.raw, 'utf8')
+  const plan = planAgentExport(planOf('mimoDesktop', MIMO_PROFILE))
+  if (!plan.ok) {
+    check(`JSONC ${c.name}`, false, plan.error ?? '预演失败')
+    continue
+  }
+  const content = plan.files[0].content
+  // 模拟落盘，再用模块自己的 verifyAgentConfig 判「合法 JSONC + 真的写进了 llm-monitor」
+  writeFileSync(mimoPath, content, 'utf8')
+  const v = verifyAgentConfig(plan)
+  const kept = c.expectKeep.filter((k) => !content.includes(k))
+  const ok = v.ok && kept.length === 0
+  check(
+    `JSONC ${c.name}`,
+    ok,
+    !v.ok ? `校验失败：${v.error}` : kept.length ? `丢了原文片段：${kept.join(' / ')}` : undefined
+  )
+}
+
 // ── 6. 汇总 ──
 const bad = results.filter((r) => !r.ok)
 console.log('\n=== 写入通道汇总 ===')
@@ -308,6 +390,5 @@ for (const row of protocolRows) {
 }
 
 console.log(`\n检测到的已安装目标：${detected.filter((t) => t.installed).length}/${detected.length}${missingEvidence.length ? `（缺证据：${missingEvidence.join(', ')}）` : ''}`)
-rmSync(BUNDLE, { force: true })
 console.log(bad.length === 0 ? '\n全部通过 ✓' : `\n${bad.length} 项未通过 ✗`)
 process.exit(bad.length === 0 ? 0 : 1)

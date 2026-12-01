@@ -293,6 +293,25 @@ export default function Report({ onBack }: ReportProps): React.JSX.Element {
   const [loading, setLoading] = useState(true)
   const [exporting, setExporting] = useState(false)
   const [exportMsg, setExportMsg] = useState('')
+  // 读取失败要显示出来：以前 try/finally 没有 catch，失败被吞掉后界面
+  // 显示成「这 N 天没有检测到消费」，把故障伪装成没数据。
+  const [loadError, setLoadError] = useState('')
+  // 导出结果的消息以前写完就永久挂在页面上（C14）：下一次切换币种/天数还在。
+  const exportMsgTimer = useRef<number | null>(null)
+  const flashExport = (text: string, ms = 8000): void => {
+    setExportMsg(text)
+    if (exportMsgTimer.current) window.clearTimeout(exportMsgTimer.current)
+    exportMsgTimer.current = window.setTimeout(() => {
+      setExportMsg('')
+      exportMsgTimer.current = null
+    }, ms)
+  }
+  useEffect(
+    () => () => {
+      if (exportMsgTimer.current) window.clearTimeout(exportMsgTimer.current)
+    },
+    []
+  )
 
   // 请求序号：快速连点「近 7 天」→「近 30 天」时两个请求同时在飞，后发先至会让旧
   // 结果覆盖新结果（按钮高亮 30 天、图表却是 7 天的数据）。只接受最新一次的结果。
@@ -311,6 +330,10 @@ export default function Report({ onBack }: ReportProps): React.JSX.Element {
       setUsage(usageReport)
       setToken(tokenReport)
       if (daily.currencies.length > 0 && !currency) setCurrency(daily.currencies[0])
+      setLoadError('')
+    } catch (err) {
+      if (seq !== loadSeq.current) return
+      setLoadError('读取本地账单失败：' + (err instanceof Error ? err.message : String(err)))
     } finally {
       if (seq === loadSeq.current) setLoading(false)
     }
@@ -329,15 +352,17 @@ export default function Report({ onBack }: ReportProps): React.JSX.Element {
     setExporting(true)
     try {
       const res = await window.electronAPI.exportReportCsv(days, currency)
-      setExportMsg(res.ok ? `已导出：${res.path}` : '已取消')
+      flashExport(res.ok ? `已导出：${res.path}` : '已取消')
     } catch (err) {
-      setExportMsg(`导出失败：${String(err)}`)
+      flashExport(`导出失败：${String(err)}`)
     } finally {
       setExporting(false)
     }
   }
 
   const activeCurrency = report?.currency ?? currency ?? 'CNY'
+  /** 已经拿到过一份账单（或首轮已结束）才显示金额，否则显示占位（C13）。 */
+  const statsReady = !loading || !!report
   const chartDays = report?.days ?? []
   const totalSpend = useMemo(() => chartDays.reduce((s, d) => s + d.total, 0), [chartDays])
   const rows = useMemo(
@@ -407,16 +432,18 @@ export default function Report({ onBack }: ReportProps): React.JSX.Element {
       {exportMsg && <div className="report-export-msg">{exportMsg}</div>}
 
       <div className="report-stats">
-        <StatCard label="今日消费" value={money(report?.totals.today ?? 0, activeCurrency)} />
-        <StatCard label="近 7 天" value={money(report?.totals.week ?? 0, activeCurrency)} />
+        {/* 首轮还没读到数据时显示「—」：以前这里先渲染成 0.00，用户会以为这个月
+            一分钱没花（C13）。 */}
+        <StatCard label="今日消费" value={statsReady ? money(report?.totals.today ?? 0, activeCurrency) : '—'} />
+        <StatCard label="近 7 天" value={statsReady ? money(report?.totals.week ?? 0, activeCurrency) : '—'} />
         <StatCard
           label="本月"
-          value={money(report?.totals.month ?? 0, activeCurrency)}
+          value={statsReady ? money(report?.totals.month ?? 0, activeCurrency) : '—'}
           hint="按自然月统计"
         />
         <StatCard
           label="累计"
-          value={money(report?.totals.all ?? 0, activeCurrency)}
+          value={statsReady ? money(report?.totals.all ?? 0, activeCurrency) : '—'}
           hint={report?.firstSampleAt ? `自 ${new Date(report.firstSampleAt).toLocaleDateString('zh-CN')} 起` : '还没有采样'}
         />
       </div>
@@ -425,6 +452,8 @@ export default function Report({ onBack }: ReportProps): React.JSX.Element {
       <div className="settings-card report-card">
         {loading && chartDays.length === 0 ? (
           <div className="report-empty">正在读取本地账单…</div>
+        ) : loadError ? (
+          <div className="report-empty">{loadError}</div>
         ) : totalSpend <= 0 && mode !== 'treemap' ? (
           <div className="report-empty">
             这 {days} 天没有检测到消费。余额变小才会记一笔——先跑一轮检测，之后就会自动累积。

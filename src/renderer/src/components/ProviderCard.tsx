@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type { Provider, ProviderStatus } from '../preload'
 import AgentExportModal from './AgentExportModal'
 import { useBailianQuota } from '../bailianQuota'
@@ -154,6 +154,25 @@ function ProviderCard({ provider, keyMask, fullKey, label, keyIndex, status, onC
   // 状态刷新）卡在弹窗上，直到用户点确定。改成卡片内的短暂提示。
   const [notice, setNotice] = useState('')
   const [, forceTick] = useState(0)
+  // notice/copied 的自动消失计时器要挂在 ref 上：组件卸载或连续触发时
+  // 清掉旧的，避免定时器泄漏到已卸载组件上（B8/C20）。
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const flashNotice = (msg: string, ms = 12_000) => {
+    setNotice(msg)
+    if (noticeTimer.current) clearTimeout(noticeTimer.current)
+    noticeTimer.current = setTimeout(() => {
+      setNotice('')
+      noticeTimer.current = null
+    }, ms)
+  }
+  useEffect(
+    () => () => {
+      if (noticeTimer.current) clearTimeout(noticeTimer.current)
+      if (copiedTimer.current) clearTimeout(copiedTimer.current)
+    },
+    [],
+  )
 
   // 限流徽标是按「当前时间」算出来的，但冷却期内主进程不再推状态，倒计时到点后卡片
   // 不会自己重画，徽标就会一直挂着那个已经过去的时刻。到点主动重渲染一次把它摘掉。
@@ -171,7 +190,11 @@ function ProviderCard({ provider, keyMask, fullKey, label, keyIndex, status, onC
     try {
       await window.electronAPI.copyText(fullKey)
       setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
+      if (copiedTimer.current) clearTimeout(copiedTimer.current)
+      copiedTimer.current = setTimeout(() => {
+        setCopied(false)
+        copiedTimer.current = null
+      }, 1500)
     } catch {
       /* clipboard denied */
     }
@@ -184,12 +207,17 @@ function ProviderCard({ provider, keyMask, fullKey, label, keyIndex, status, onC
       // 传这把密钥的尾 6 位：控制台按「小米账号」登录，一个小米账号一条会话，
       // 想连 7001 的账号就点 7001 的按钮，不会被自动登回 7002 的账号。
       const res = await window.electronAPI.mimoConnect(fullKey.slice(-6))
-      if (res?.ok && res.keyFound === false) {
-        setNotice(
+      if (!res?.ok) {
+        // 登录失败/被取消以前被静默吞掉（只处理 keyFound===false），用户点了
+        // 按钮毫无反应。把主进程给的原因显示出来。
+        flashNotice(res?.error || '连接控制台失败，请重试')
+      } else if (res.keyFound === false) {
+        flashNotice(
           `刚登录的小米账号（${res.accountId ?? '未知'}）名下没有…${fullKey.slice(-6)} 这把密钥，登错账号了：再点一次「连接控制台」登录它所属的账号`
         )
-        setTimeout(() => setNotice(''), 12_000)
       }
+    } catch (err) {
+      flashNotice('连接控制台失败：' + (err instanceof Error ? err.message : String(err)))
     } finally {
       setConnecting(false)
     }
@@ -362,7 +390,11 @@ function statusShallowEqual(
     (a.throttledUntil ?? 0) === (b.throttledUntil ?? 0) &&
     (a.latencyHistory?.join(',') ?? '') === (b.latencyHistory?.join(',') ?? '') &&
     (a.balanceInfo?.available ?? null) === (b.balanceInfo?.available ?? null) &&
-    (a.balanceInfo?.accountScope ?? false) === (b.balanceInfo?.accountScope ?? false)
+    (a.balanceInfo?.accountScope ?? false) === (b.balanceInfo?.accountScope ?? false) &&
+    // 币种/账号/total_used 也会显示在卡片上，漏比会导致余额变了卡片不刷新（C19）
+    (a.balanceInfo?.currency ?? '') === (b.balanceInfo?.currency ?? '') &&
+    (a.balanceInfo?.accountId ?? '') === (b.balanceInfo?.accountId ?? '') &&
+    (a.balanceInfo?.total_used ?? null) === (b.balanceInfo?.total_used ?? null)
   )
 }
 

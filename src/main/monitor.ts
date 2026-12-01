@@ -3,6 +3,7 @@ import {
   findMimoSessionBySuffix,
   getMimoSessions,
   getSettings,
+  MimoSession,
   removeMimoSession,
   saveMimoSession,
 } from './store'
@@ -80,6 +81,11 @@ export interface BalanceSampleEvent {
 /** MiMo 控制台的累计用量采样（token / 金额都是累计值）。 */
 export interface UsageSampleEvent {
   providerId: string
+  /**
+   * 控制台账号 id —— 多个账号各有各的累计值，不能混成一条序列做差分。
+   * 老版本没有这个字段，读历史数据时按空字符串当「同一个未知账号」处理。
+   */
+  accountId?: string
   totalToken: number
   inputToken: number
   outputToken: number
@@ -137,8 +143,12 @@ export class MonitorEngine {
    * 缓存 60 秒（不同账号互不影响）。
    */
   private mimoAccountCache: Map<string, { at: number; info: BalanceInfo | null }> = new Map()
+  /** 同一账号的余额请求合并（缓存刚过期时同账号的多把 key 会同时 miss）。 */
+  private mimoBalanceInFlight: Map<string, Promise<{ info: BalanceInfo | null; status: number }>> = new Map()
   /** 导入新 key 撞上在途探测时挂起的补跑标记（当前轮结束立即全量重测）。 */
   private pendingRecheck = new Set<string>()
+  /** 轮次代号：停止监测时自增，在途探测据此作废（G12）。 */
+  private runGeneration = 0
   /** 429 限流退避：statusKey → 最早可探测时间 / 连续被限流次数。 */
   private throttle: Map<string, { until: number; strikes: number }> = new Map()
   /**
@@ -349,18 +359,28 @@ export class MonitorEngine {
     })
   }
 
-  /** MiMo 用量采样，自带 90 秒节流；失败静默（不影响监测）。 */
-  private async sampleMimoUsage(cookie: string): Promise<void> {
+  /**
+   * MiMo 用量采样，自带 90 秒节流 —— 按**账号**节流，不是全局一个 'mimo' 键：
+   * 多个控制台账号各有一份累计用量，共用同一个节流键会让别的账号的采样被整个跳过，
+   * 报表里就会出现「某个账号一整天没有用量」的假数据（G2/A6）。
+   */
+  private async sampleMimoUsage(sess: MimoSession): Promise<void> {
     if (!this.onUsageSample) return
-    const last = this.lastUsageAt.get('mimo') ?? 0
+    const throttleKey = `mimo:${sess.accountId}`
+    const last = this.lastUsageAt.get(throttleKey) ?? 0
     if (Date.now() - last < 90_000) return
-    this.lastUsageAt.set('mimo', Date.now())
     try {
-      const usage = await fetchMimoUsage(cookie)
-      if (!usage) return
-      this.onUsageSample({ providerId: 'mimo', ...usage })
+      const usage = await fetchMimoUsage(sess.cookie)
+      if (!usage) {
+        // 没拿到数据（网络抖动/接口异常）：别把 90 秒窗口占满，30 秒后重试（G4）。
+        this.lastUsageAt.set(throttleKey, Date.now() - 60_000)
+        return
+      }
+      this.lastUsageAt.set(throttleKey, Date.now())
+      this.onUsageSample({ providerId: 'mimo', accountId: sess.accountId, ...usage })
     } catch {
       // 用量采样失败不是监测错误，下一轮再试
+      this.lastUsageAt.set(throttleKey, Date.now() - 60_000)
     }
   }
 
@@ -439,6 +459,8 @@ export class MonitorEngine {
   }
 
   stopAll() {
+    // 让在途轮次作废：worker 看到代号变化就不再打剩余的 key（G12）。
+    this.runGeneration++
     for (const [id, timer] of this.timers) {
       clearInterval(timer)
       this.timers.delete(id)
@@ -475,9 +497,17 @@ export class MonitorEngine {
   }
 
   async checkProvider(providerId: string, onlyKeyIndex?: number) {
-    if (this.inFlight.has(providerId)) return
+    if (this.inFlight.has(providerId)) {
+      // 这一轮正在跑：单 key 的手动检查别直接丢掉，挂一个补跑标记，本轮回合结束
+      // 立即补测（G11）。以前这里无条件 return，用户点「检查」没有任何反应。
+      if (onlyKeyIndex !== undefined) this.pendingRecheck.add(providerId)
+      return
+    }
     const provider = this.resolve(providerId)
     if (!provider) return
+    // 轮次代号：stopAll 会把它 +1，在途的 worker 发现代号变了就放弃剩下的 key，
+    // 不再往上游打请求、也不再落状态（G12：以前点了「停止」还会继续探测完）。
+    const gen = this.runGeneration
 
     const allKeys = this.keys.get(providerId)
     if (!allKeys || allKeys.length === 0) return
@@ -506,6 +536,7 @@ export class MonitorEngine {
       let cursor = 0
       const workers: Array<Promise<void>> = []
       const runOne = async (keyIndex: number): Promise<void> => {
+        if (gen !== this.runGeneration) return
         const key = allKeys[keyIndex]
         const sk = this.statusKey(providerId, keyIndex)
         const keyMask = MonitorEngine.maskKey(key)
@@ -546,6 +577,8 @@ export class MonitorEngine {
           await new Promise((r) => setTimeout(r, this.jitterMs()))
           const probeStart = Date.now()
           const result = await this.testKey(provider, key)
+          // 探测途中用户点了「停止」：结果作废，不写状态（G12）。
+          if (gen !== this.runGeneration) return
           // 流式探测报告了「首字时间」就用它：非流式要等整段生成完才回响应头，
           // 那个数字会把「模型慢」算成「API 慢」，用户看到的 1~2 秒多来自这里。
           const latency = result.firstTokenMs ?? Date.now() - probeStart
@@ -632,11 +665,19 @@ export class MonitorEngine {
             status: stickyStatus,
             latency: result.success ? latency : (before?.latency ?? null),
             latencyHistory: this.historyFor(sk),
+            // 欠费标记只由「探测判定 outOfMoney」写入、由「成功探测」清除：
+            // 瞬态网络失败既不能证明恢复（否则 refilled 误报「已恢复」），也不能
+            // 被改写成网络错误（否则 key 掉出 pollBrokeKeys 名单，10s 余额轮询停摆）。
+            // 服务端明确回 auth 失效时才允许改写（G1）。
             errorCode: outOfMoney
               ? '余额不足，无法调用'
-              : stickyStatus === 'error'
-                ? result.error
-                : undefined,
+              : result.success
+                ? undefined
+                : before?.errorCode === '余额不足，无法调用' && !result.authValid
+                  ? before.errorCode
+                  : stickyStatus === 'error'
+                    ? result.error
+                    : undefined,
             lastChecked: Date.now(),
             authStatus: result.success ? 'valid' : everValid && failures < 3 ? 'valid' : result.authValid ? 'valid' : 'invalid',
             // Probe detected insufficient balance — record it so the box shows 没钱
@@ -646,6 +687,7 @@ export class MonitorEngine {
               : before?.balanceInfo ?? null,
           })
         } catch (err: unknown) {
+          if (gen !== this.runGeneration) return
           const message = err instanceof Error ? err.message : String(err)
           const before = this.statuses.get(sk)
           const everValid = before?.authStatus === 'valid'
@@ -657,7 +699,15 @@ export class MonitorEngine {
             keyMask,
             status: everValid && failures < 3 ? 'online' : 'offline',
             latency: before?.latency ?? null,
-            errorCode: everValid && failures < 3 ? undefined : message,
+            // 同上：探测抛异常（超时/断网）不改写欠费标记（G1）。
+            errorCode:
+              everValid && failures < 3
+                ? before?.errorCode === '余额不足，无法调用'
+                  ? before.errorCode
+                  : undefined
+                : before?.errorCode === '余额不足，无法调用'
+                  ? before.errorCode
+                  : message,
             lastChecked: Date.now(),
             authStatus: everValid && failures < 3 ? 'valid' : 'unknown',
             balanceInfo: before?.balanceInfo ?? null,
@@ -681,8 +731,8 @@ export class MonitorEngine {
       this.inFlight.delete(providerId)
       this.runningCount--
       // 导入新 key 撞上这一轮时挂起的补跑：当前轮结束立即全量重测，
-      // 不等下一个轮询间隔。
-      if (this.pendingRecheck.delete(providerId)) {
+      // 不等下一个轮询间隔。已停止监测（代号变了）就不用补跑了。
+      if (this.pendingRecheck.delete(providerId) && gen === this.runGeneration) {
         void this.checkProvider(providerId)
       }
       // Process next queued provider if any（停止监测后不再续跑）
@@ -703,6 +753,17 @@ export class MonitorEngine {
   }
 
   /**
+   * Anthropic 协议的 baseUrl 归一化：内置厂商给的是裸域
+   * （https://api.anthropic.com），自定义中转站常写成带 /v1 的
+   * （https://relay.example.com/v1）。直接拼 `/v1/messages` 会变成
+   * /v1/v1/messages 全挂，所以所有拼 Anthropic 路径的地方都走这里（G7）。
+   */
+  static anthropicBase(baseUrl: string): string {
+    const base = baseUrl.replace(/\/+$/, '')
+    return /\/v1$/.test(base) ? base : `${base}/v1`
+  }
+
+  /**
    * 金额字段统一归一化成数字。上游有时回字符串（`{"balance":"0.88"}`），直接塞进
    * BalanceInfo 会让 recordBalanceSample 的 Number.isFinite 判断失败、采样被静默
    * 丢弃 —— 卡片上看着有余额，账单页「今日消费」却永远是 0。顺带修掉
@@ -716,10 +777,16 @@ export class MonitorEngine {
 
   /** 402 or "insufficient balance"-style errors mean the key has no money. */
   static isOutOfMoney(result: { status?: number; error?: string }): boolean {
-
     if (result.status === 402) return true
     const e = result.error ?? ''
-    return /insufficient.{0,20}balance|余额不足|insufficient_quota|quota.{0,10}exceeded|credit|欠费|no.{0,10}funds/i.test(e)
+    // 哨兵文案（探测器自己判定没钱时写的）与明确的欠费措辞。
+    // 这里以前带一个裸 `credit` 和宽松的 `quota.{0,10}exceeded`：任何
+    // 「credit card declined」「quota exceeded for this region」都会被误判成欠费，
+    // 于是卡片挂上「没钱」、还压住后续所有「余额恢复」告警。现在只认余额相关的短语。
+    if (MonitorEngine.looksLikeOutOfBalance(e)) return true
+    return /insufficient_quota|exceeded your current quota|quota.{0,10}(?:exhausted|depleted)|credit.{0,20}too low|欠费|no.{0,10}funds/i.test(
+      e
+    )
   }
 
   /**
@@ -729,7 +796,7 @@ export class MonitorEngine {
    */
   static looksLikeOutOfBalance(text?: string): boolean {
     if (!text) return false
-    return /insufficient.{0,20}(?:balance|funds?)|balance.{0,20}insufficient|余额不足|欠费|no.{0,10}funds|out of (?:balance|credit)|suspended due to|recharge (?:your|the) account/i.test(
+    return /insufficient.{0,20}(?:balance|funds?|credit)|balance.{0,20}(?:insufficient|too low)|credit.{0,20}too low|余额不足|欠费|no.{0,10}funds|out of (?:balance|credit)|suspended due to|recharge (?:your|the) account/i.test(
       text
     )
   }
@@ -864,6 +931,22 @@ export class MonitorEngine {
       completion = Math.max(probeTokens, 1)
     }
     const total = prompt + completion
+    if (!Number.isFinite(total) || total <= 0) return
+    this.onProbeUsage({ providerId, prompt, completion, total })
+  }
+
+  /**
+   * 「测延迟」拿到厂商回的 usage 时也记一笔用量（G9：以前这条路径消耗的 token
+   * 完全不进账，账单页的用量与真实扣费对不上）。取不到 usage 就静默跳过。
+   */
+  private reportLatencyUsage(
+    providerId: string,
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+  ): void {
+    if (!this.onProbeUsage || !usage) return
+    const prompt = MonitorEngine.toAmount(usage.prompt_tokens) ?? 0
+    const completion = MonitorEngine.toAmount(usage.completion_tokens) ?? 0
+    const total = MonitorEngine.toAmount(usage.total_tokens) ?? prompt + completion
     if (!Number.isFinite(total) || total <= 0) return
     this.onProbeUsage({ providerId, prompt, completion, total })
   }
@@ -1076,7 +1159,7 @@ export class MonitorEngine {
     key: string,
     opts?: { signal?: AbortSignal; timeoutMs?: number }
   ): Promise<{ success: boolean; authValid: boolean; error?: string; status?: number; retryAfterMs?: number; outOfBalance?: boolean; firstTokenMs?: number }> {
-    const url = `${provider.baseUrl}/v1/messages`
+    const url = `${MonitorEngine.anthropicBase(provider.baseUrl)}/messages`
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 10000)
     const onExternalAbort = (): void => controller.abort()
@@ -1298,15 +1381,38 @@ export class MonitorEngine {
     }
   }
 
+  /**
+   * 同一账号同一时刻只打一次余额接口：缓存 60 秒过期的那一轮，同账号的 4 把 key
+   * 会同时 miss，以前会并发打 4 次（注释承诺的「同一账号只打一次」并没有做到）。
+   */
+  private fetchMimoBalanceDeduped(
+    cookie: string,
+    accountId: string
+  ): Promise<{ info: BalanceInfo | null; status: number }> {
+    const existing = this.mimoBalanceInFlight.get(accountId)
+    if (existing) return existing
+    const pending = fetchMimoBalance(cookie).finally(() => {
+      if (this.mimoBalanceInFlight.get(accountId) === pending) {
+        this.mimoBalanceInFlight.delete(accountId)
+      }
+    })
+    this.mimoBalanceInFlight.set(accountId, pending)
+    return pending
+  }
+
+  /**
+   * 查一次余额。返回值表示「这次有没有拿到确定结论」：true 才不会让 60 秒节流
+   * 窗口被白白占用，false 表示网络抖动/接口异常，调用方应该很快重试（G4）。
+   */
   private async checkBalance(
     provider: Provider,
     key: string,
     providerId: string,
     statusKey: string,
     opts: { skipCache?: boolean } = {}
-  ) {
+  ): Promise<boolean> {
     try {
-      if (!provider.balanceUrl) return
+      if (!provider.balanceUrl) return true
 
       // MiMo: balance needs the console session cookie, not the sk- key
       // (see src/main/mimo.ts). Cookie missing/expired → clear balance so the
@@ -1317,21 +1423,27 @@ export class MonitorEngine {
       if (providerId === 'mimo') {
         const suffix = key.slice(-6)
         let sess = findMimoSessionBySuffix(suffix)
+        // 兜底猜的账号（老版本迁移过来的孤儿会话）：查到 key 列表后必须复核，
+        // 猜错就不能把别人的钱包画到这把 key 上（G6）。
+        let matchedByOrphan = false
         if (!sess) {
           // 老版本只存了一条全局 cookie，迁移过来的会话还不知道名下有哪些 key
           //（keySuffixes 为空）。应用里只有这一个账号时，就当它是这把 key 的账号 ——
           // 下面查到余额后会补拉 key 列表落库，之后就能精确匹配。多账号用户则要在
           // 每张卡片上各点一次「连接控制台」，这正是本次要的「按账号分离」。
           const orphans = getMimoSessions().filter((s) => s.keySuffixes.length === 0)
-          if (orphans.length === 1) sess = orphans[0]
+          if (orphans.length === 1) {
+            sess = orphans[0]
+            matchedByOrphan = true
+          }
         }
         if (!sess) {
           // 已经确认没钱的 key（探测回 429 insufficient balance）：别用 null 把「没钱」
           // 擦成「连接控制台」—— 欠费的账号再登录控制台也只是看到 0，用户不用连。
-          if (this.statuses.get(statusKey)?.errorCode === '余额不足，无法调用') return
+          if (this.statuses.get(statusKey)?.errorCode === '余额不足，无法调用') return true
           // 这把 key 还没连过控制台（或会话已失效被清掉）：清空余额，卡片挂「连接控制台」。
           this.applyBalance(statusKey, null)
-          return
+          return true
         }
 
         const cached = this.mimoAccountCache.get(sess.accountId)
@@ -1339,18 +1451,20 @@ export class MonitorEngine {
         if (!opts.skipCache && cached && Date.now() - cached.at < 60_000) {
           info = cached.info
         } else {
-          const res = await fetchMimoBalance(sess.cookie)
+          // 同一账号的 4 把 key 会在缓存过期的那一轮同时 miss：这里按账号合并成
+          // 一次请求（注释早就在承诺「同一账号只打一次」，但以前按 key 节流时做不到）。
+          const res = await this.fetchMimoBalanceDeduped(sess.cookie, sess.accountId)
           if (res.status === 401 || res.status === 403) {
             // 会话过期：删掉这个账号，卡片回到「连接控制台」，别拿旧余额骗人。
             removeMimoSession(sess.accountId)
             this.mimoAccountCache.delete(sess.accountId)
             this.applyBalance(statusKey, null)
-            return
+            return true
           }
           if (res.status !== 200) {
             // 网络抖动 / 接口异常：保留上一次读数，不要把余额擦掉。
             this.applyBalance(statusKey, undefined)
-            return
+            return false
           }
           info = res.info
           this.mimoAccountCache.set(sess.accountId, { at: Date.now(), info })
@@ -1359,14 +1473,20 @@ export class MonitorEngine {
             const list = await fetchMimoKeyList(sess.cookie)
             if (list && list.length > 0) {
               saveMimoSession({ ...sess, keySuffixes: list, updatedAt: Date.now() })
+              // 兜底猜的账号：拿到它名下的尾号列表后复核一次。列表里没有这把 key
+              // 就说明猜错了（那是另一个账号的会话），不要写它的余额。
+              if (matchedByOrphan && !list.includes(suffix)) {
+                this.applyBalance(statusKey, undefined)
+                return true
+              }
             }
           }
         }
 
         this.applyBalance(statusKey, info)
         // 用量（token）是另一个接口，同一个 cookie 再拉一次；有余额才拉。
-        if (info) void this.sampleMimoUsage(sess.cookie)
-        return
+        if (info) void this.sampleMimoUsage(sess)
+        return true
       }
 
       const headers: Record<string, string> = {
@@ -1387,9 +1507,9 @@ export class MonitorEngine {
         // 正数（用户会以为还有钱）。其它非 2xx 保留旧值，等下一轮再试。
         if (resp.status === 401 || resp.status === 403) {
           this.applyBalance(statusKey, null)
-          return
+          return true
         }
-        if (!resp.ok) return
+        if (!resp.ok) return false
         // 超时定时器覆盖到 body 读完（与探测器同理：只拿到响应头不算完）。
         data = await resp.json()
       } finally {
@@ -1400,12 +1520,14 @@ export class MonitorEngine {
 
       if (providerId === 'deepseek') {
         // Verified 2026-10: { is_available, balance_infos: [{ currency, total_balance, granted_balance, topped_up_balance }] }
+        // 注意：这三个都是「还剩多少」（total = granted + topped_up），接口不给「已用」，
+        // 所以不要把 topped_up_balance 塞进 total_used（那是充值余额，不是消费额），
+        // 也不要拿 sum 减 total —— 恒等于 0。没有可靠来源就干脆不填。
         const b = data.balance_infos?.[0]
         info = {
           currency: b?.currency ?? 'CNY',
           available: MonitorEngine.toAmount(b?.total_balance),
           total_granted: MonitorEngine.toAmount(b?.granted_balance),
-          total_used: MonitorEngine.toAmount(b?.topped_up_balance),
           raw: data,
         }
       } else if (providerId === 'moonshot') {
@@ -1433,7 +1555,7 @@ export class MonitorEngine {
         if (v !== undefined) {
           info = { currency: data.currency ?? data.unit ?? 'CNY', available: v, raw: data }
         } else {
-          return // can't parse — don't display partial info
+          return false // can't parse — don't display partial info
         }
       }
 
@@ -1441,8 +1563,11 @@ export class MonitorEngine {
       // 有钱」的守卫。以前这里直接改 status.balanceInfo，Moonshot 这类欠费但仍能查到
       // 残留余额的账号会出现「卡片显示有余额、实际调用全 429」的矛盾状态。
       this.applyBalance(statusKey, info)
+      return true
     } catch {
-      // balance check failures are non-critical
+      // balance check failures are non-critical —— 但要告诉调用方这是失败，
+      // 别让一次网络抖动也占满 60 秒节流窗口（G4）。
+      return false
     }
   }
 
@@ -1612,11 +1737,13 @@ export class MonitorEngine {
   private async checkBalanceThrottled(provider: Provider, key: string, statusKey: string): Promise<void> {
     const last = this.lastBalanceAt.get(statusKey) ?? 0
     if (Date.now() - last < 60_000) return
-    this.lastBalanceAt.set(statusKey, Date.now())
     try {
-      await this.checkBalance(provider, key, provider.id, statusKey)
+      const settled = await this.checkBalance(provider, key, provider.id, statusKey)
+      // 拿到确定结论才记满 60 秒；失败（超时/网络抖动）只压 45 秒，15 秒后就能重试。
+      // 以前在请求**之前**就打时间戳，一次抖动就白丢一分钟的余额刷新机会。
+      this.lastBalanceAt.set(statusKey, settled ? Date.now() : Date.now() - 45_000)
     } catch {
-      // non-critical
+      this.lastBalanceAt.set(statusKey, Date.now() - 45_000)
     }
   }
 
@@ -1723,8 +1850,7 @@ export class MonitorEngine {
 
     let url = provider.baseUrl.replace(/\/$/, '')
     if (provider.protocol === 'anthropic') {
-      if (!url.endsWith('/v1')) url += '/v1'
-      url += '/models'
+      url = `${MonitorEngine.anthropicBase(provider.baseUrl)}/models`
     } else if (provider.protocol === 'gemini') {
       // Gemini: GET /v1beta/models?key=...
       if (!/\/v1beta$/.test(url)) url += '/v1beta'
@@ -1737,7 +1863,8 @@ export class MonitorEngine {
     }
 
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 12_000)
+    const LIST_MODELS_TIMEOUT_MS = 12_000
+    const timer = setTimeout(() => controller.abort(), LIST_MODELS_TIMEOUT_MS)
     try {
       const headers: Record<string, string> = { Accept: 'application/json' }
       if (provider.protocol === 'anthropic') {
@@ -1790,7 +1917,7 @@ export class MonitorEngine {
       return { ok: true, models: ids }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      return { ok: false, models: [], error: /abort/i.test(message) ? '请求超时（20s）' : message }
+      return { ok: false, models: [], error: /abort/i.test(message) ? '请求超时（12s）' : message }
     } finally {
       clearTimeout(timer)
     }
@@ -1845,7 +1972,7 @@ export class MonitorEngine {
       // Stream so we can stop at the first token instead of waiting for the
       // whole completion (that was the main source of "测延迟太慢").
       if (provider.protocol === 'anthropic') {
-        url = `${provider.baseUrl.replace(/\/$/, '')}/v1/messages`
+        url = `${MonitorEngine.anthropicBase(provider.baseUrl)}/messages`
         headers = {
           ...headers,
           'x-api-key': key,
@@ -1934,13 +2061,15 @@ export class MonitorEngine {
             if (MonitorEngine.isStreamDone(evt, provider.protocol)) {
               reader.cancel().catch(() => {})
               const latencyMs = ttft || Date.now() - start
+              const usage = MonitorEngine.extractStreamUsage(evt, provider.protocol)
+              this.reportLatencyUsage(provider.id, usage)
               return {
                 ok: true,
                 latencyMs,
                 status: resp.status,
                 text: extracted.slice(0, 500) || undefined,
                 model,
-                usage: MonitorEngine.extractStreamUsage(evt, provider.protocol),
+                usage,
               }
             }
           } catch {

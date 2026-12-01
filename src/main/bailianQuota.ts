@@ -95,6 +95,10 @@ const EMPTY_SUMMARY: FreeQuotaSummary = {
 }
 
 const CACHE_MS = 5 * 60 * 1000
+/** 单次网关请求的超时：网关挂住时必须自己掐断，否则面板会一直等。 */
+const REQUEST_TIMEOUT_MS = 20 * 1000
+/** 整张表（5 个模型大类，每类可能轮询 25 次）的总超时。 */
+const QUOTA_TIMEOUT_MS = 60 * 1000
 let cache: FreeQuotaResult | null = null
 let inFlight: Promise<FreeQuotaResult> | null = null
 
@@ -126,25 +130,37 @@ async function callGateway(data: unknown): Promise<{ json: any; text: string }> 
     region: REGION,
   })
   const url = `${GATEWAY_URL}?action=BroadScopeAspnGateway&product=sfm_bailian&api=${encodeURIComponent(QUOTA_API)}&_v=`
-  const resp = await consoleSession().fetch(url, {
-    method: 'POST',
-    // 注意：这里不能手工塞 origin / referer —— Chromium 网络栈会因为「禁止改写的请求头」
-    // 直接返回 net::ERR_BLOCKED_BY_CLIENT（实测），去掉了反而正常。
-    // 会话自己带着控制台的 cookie，网关只认 cookie。
-    headers: {
-      'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
-      accept: 'application/json, text/plain, */*',
-    },
-    body: body.toString(),
-  })
-  const text = await resp.text()
-  let json: any = null
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
-    json = JSON.parse(text)
-  } catch {
-    // 非 JSON（比如整页跳到了登录页）交给调用方按「未登录」处理
+    const resp = await consoleSession().fetch(url, {
+      method: 'POST',
+      // 注意：这里不能手工塞 origin / referer —— Chromium 网络栈会因为「禁止改写的请求头」
+      // 直接返回 net::ERR_BLOCKED_BY_CLIENT（实测），去掉了反而正常。
+      // 会话自己带着控制台的 cookie，网关只认 cookie。
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        accept: 'application/json, text/plain, */*',
+      },
+      body: body.toString(),
+      signal: controller.signal,
+    })
+    const text = await resp.text()
+    let json: any = null
+    try {
+      json = JSON.parse(text)
+    } catch {
+      // 非 JSON（比如整页跳到了登录页）交给调用方按「未登录」处理
+    }
+    return { json, text }
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`免费额度接口超时（${REQUEST_TIMEOUT_MS / 1000}s 没响应）`)
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
   }
-  return { json, text }
 }
 
 function looksLikeNotLoggedIn(text: string, json: any): boolean {
@@ -180,6 +196,14 @@ async function hasLoginCookie(): Promise<boolean> {
   }
 }
 
+/** 把控制台返回的有效期统一成毫秒时间戳：既可能是毫秒也可能是秒（C49）。 */
+function normalizeExpireAt(raw?: number): number | undefined {
+  if (raw === undefined || !Number.isFinite(raw) || raw <= 0) return undefined
+  if (raw >= 1e12) return raw // 毫秒时间戳（2001 年以后）
+  if (raw >= 1e9) return raw * 1000 // 秒时间戳（2001 年以后）
+  return undefined // 更小的值不像时间戳（可能是天数/百分比），不硬猜
+}
+
 /** 解析一条 freeTierQuotas 记录，字段名照控制台前端的映射（quotaTotal 等）。 */
 function parseRow(raw: any, modelType: BailianModelType): FreeQuotaRow | null {
   const model = raw?.model ?? raw?.modelCode ?? raw?.modelName
@@ -196,7 +220,7 @@ function parseRow(raw: any, modelType: BailianModelType): FreeQuotaRow | null {
     total,
     remainPercentage:
       percent !== undefined ? percent : total > 0 ? (remaining / total) * 100 : undefined,
-    expireAt: validity && validity > 1e12 ? validity : undefined,
+    expireAt: normalizeExpireAt(validity),
     isValid: validFlag && remaining > 0,
     stopOnExhaust: raw.freeTierOnly === true,
   }
@@ -250,19 +274,32 @@ async function queryModelType(modelType: BailianModelType): Promise<{
 }
 
 function summarize(rows: FreeQuotaRow[], overviews: any[]): FreeQuotaSummary {
-  const overview = overviews.find((item) => item && typeof item === 'object')
+  // 5 个模型大类各自返回一份 overview，必须全部加起来；早先只取了第一份（Text），
+  // 于是「有额度模型数/超 50%/超 80%」只统计大语言模型，和下面按全部 rows 算的
+  // remainingTokens 口径对不上。
+  const validOverviews = overviews.filter((item) => item && typeof item === 'object')
   let exhaustedFromOverview: number | undefined
   let over50 = 0
   let over80 = 0
   let withQuota = 0
   let total = 0
 
-  if (overview) {
-    const above = toNumber(overview.modelsWithQuotaAbove50Percent) ?? 0
-    over50 = toNumber(overview.modelsWithQuotaBetween20And50Percent) ?? 0
-    over80 = toNumber(overview.modelsWithQuotaBetween0And20Percent) ?? 0
-    withQuota = above + over50 + over80
-    total = toNumber(overview.totalModelCount) ?? rows.length
+  if (validOverviews.length > 0) {
+    let hasTotal = false
+    for (const overview of validOverviews) {
+      const above = toNumber(overview.modelsWithQuotaAbove50Percent) ?? 0
+      const mid = toNumber(overview.modelsWithQuotaBetween20And50Percent) ?? 0
+      const low = toNumber(overview.modelsWithQuotaBetween0And20Percent) ?? 0
+      over50 += mid
+      over80 += low
+      withQuota += above + mid + low
+      const overviewTotal = toNumber(overview.totalModelCount)
+      if (overviewTotal !== undefined) {
+        total += overviewTotal
+        hasTotal = true
+      }
+    }
+    if (!hasTotal) total = rows.length
     exhaustedFromOverview = Math.max(total - withQuota, 0)
   } else {
     for (const row of rows) {
@@ -333,8 +370,17 @@ export async function getFreeQuota(force = false): Promise<FreeQuotaResult> {
   if (!force && cache && Date.now() - cache.fetchedAt < CACHE_MS) return cache
   if (inFlight) return inFlight
   inFlight = (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
-      const result = await fetchQuota()
+      // 网关偶尔会挂住不回包：没有总超时的话 inFlight 永远不 settle，
+      // 额度面板就一直停在加载中，直到重启应用。
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`免费额度查询超时（${QUOTA_TIMEOUT_MS / 1000}s），请稍后重试`)),
+          QUOTA_TIMEOUT_MS
+        )
+      })
+      const result = await Promise.race([fetchQuota(), timeout])
       cache = result
       return result
     } catch (err) {
@@ -345,6 +391,7 @@ export async function getFreeQuota(force = false): Promise<FreeQuotaResult> {
       }
       return emptyResult(message, cache?.loggedIn ?? false)
     } finally {
+      if (timer) clearTimeout(timer)
       inFlight = null
     }
   })()
@@ -365,8 +412,8 @@ export interface BailianLoginResult {
 
 /**
  * 打开百炼控制台的「免费额度」页让用户登录。
- * 登录成功后窗口不会自动关（用户可能还要点「用完即停」），但我们一旦检测到
- * 能拿到额度，就把结果返回给 UI，并保留窗口让用户自己关。
+ * 一旦能拿到额度就把结果返回给 UI 并关掉窗口（用户想自己看可以再打开控制台）；
+ * 5 分钟还拿不到就超时关闭。
  */
 export async function openBailianLogin(
   parent: BrowserWindow | null
@@ -384,9 +431,11 @@ export async function openBailianLogin(
   // 深链在未登录时只会停在空白页，用户找不到登录入口。
   await win.loadURL(CONSOLE_ROOT).catch(() => undefined)
 
+  // 轮询间隔 2s：每轮要打 5 个模型大类的额度接口，1.5s 一轮对网关有点凶（C50）。
+  const LOGIN_POLL_MS = 2000
   const deadline = Date.now() + 5 * 60 * 1000
   while (Date.now() < deadline && !win.isDestroyed()) {
-    await new Promise((resolve) => setTimeout(resolve, 1500))
+    await new Promise((resolve) => setTimeout(resolve, LOGIN_POLL_MS))
     const result = await getFreeQuota(true)
     if (result.ok) {
       if (!win.isDestroyed()) win.close()

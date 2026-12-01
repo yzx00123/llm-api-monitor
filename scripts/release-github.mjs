@@ -65,7 +65,8 @@ function repoSlug() {
 }
 
 function readVersion() {
-  const arg = process.argv.slice(2).find((a) => /^\d+\.\d+\.\d+/.test(a))
+  // 允许 `npm run release -- 1.3.7` 和 `-- v1.3.7` 两种写法（C37）
+  const arg = process.argv.slice(2).find((a) => /^v?\d+\.\d+\.\d+/.test(a))
   if (arg) return arg.replace(/^v/, '')
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
   return pkg.version
@@ -84,6 +85,9 @@ function resolveCommit(tag, version) {
   } catch {
     /* ignore */
   }
+  // 找不到对应提交就退回 HEAD：Release 会挂到「当前最新提交」上（C41）。
+  // 这多半是还没提交/没打 tag 就发版，提示一下，免得 release 页面指向错误的代码。
+  console.warn(`[release] 警告：找不到 ${tag} 对应的提交（没有 tag，也没有 "v${version}: ..." 的提交信息），先挂到 HEAD`)
   return gitOut(['rev-parse', 'HEAD'])
 }
 
@@ -91,8 +95,11 @@ function resolveCommit(tag, version) {
 function releaseBody(version) {
   const readme = readFileSync(path.join(repoRoot, 'README.md'), 'utf8')
   const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  // 从 "### vX.Y.Z" 起，到下一个 "### v..." / 下一个 "## ..." / 文件末尾为止（要跨多个条目行）
-  const match = readme.match(new RegExp(`^### v${escaped}[^\\n]*\\n([\\s\\S]*?)(?=^### |^## |(?![\\s\\S]))`, 'm'))
+  // 从 "### vX.Y.Z" 起，到下一个 "### v..." / 下一个 "## ..." / 文件末尾为止（要跨多个条目行）。
+  // 版本号后面要断开：否则取 1.5 的日志会顺手把 1.5.5 的条目也算进来（C38）。
+  const match = readme.match(
+    new RegExp(`^### v${escaped}(?![\\d.])[^\\n]*\\n([\\s\\S]*?)(?=^### |^## |(?![\\s\\S]))`, 'm')
+  )
   const bullets = match && match[1].trim() ? match[1].trim() : '- 见仓库 README 更新日志'
   return `## v${version}\n\n### 变更\n${bullets}\n`
 }
@@ -133,8 +140,22 @@ class GitHub {
     return json
   }
 
-  listReleases() {
-    return this.call('GET', `/repos/${this.owner}/${this.repo}/releases?per_page=100`)
+  /**
+   * 列出仓库的 Release。原来只取 per_page=100 的第一页，一旦 Release 超过 100 个
+   * 就找不到旧版本，会重复创建同名 Release（C40）。这里翻页到底。
+   */
+  async listReleases() {
+    const all = []
+    for (let page = 1; page <= 20; page++) {
+      const batch = await this.call(
+        'GET',
+        `/repos/${this.owner}/${this.repo}/releases?per_page=100&page=${page}`
+      )
+      if (!Array.isArray(batch) || batch.length === 0) break
+      all.push(...batch)
+      if (batch.length < 100) break
+    }
+    return all
   }
 
   async ensureRelease(tag, name, body, targetCommitish) {
@@ -172,12 +193,21 @@ class GitHub {
       await this.call('DELETE', `/repos/${this.owner}/${this.repo}/releases/assets/${existing.id}`)
     }
     const blob = await openAsBlob(filePath)
-    const uploaded = await this.call(
-      'POST',
-      `https://uploads.github.com/repos/${this.owner}/${this.repo}/releases/${release.id}/assets?name=${encodeURIComponent(name)}`,
-      blob,
-      { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) }
-    )
+    let uploaded
+    try {
+      uploaded = await this.call(
+        'POST',
+        `https://uploads.github.com/repos/${this.owner}/${this.repo}/releases/${release.id}/assets?name=${encodeURIComponent(name)}`,
+        blob,
+        { 'Content-Type': 'application/octet-stream', 'Content-Length': String(size) }
+      )
+    } catch (err) {
+      // 旧包已经删掉、新包又没传上去的话，Release 会变成「有正文没安装包」。
+      // 这个脚本可以重复执行，所以只要提示一条能直接照做的补救命令就行（C39）。
+      throw new Error(
+        `上传安装包失败（旧同名包可能已被删除）：${err.message}\n直接重跑 \`npm run release\` 会重新上传（幂等）。`
+      )
+    }
     return uploaded
   }
 }

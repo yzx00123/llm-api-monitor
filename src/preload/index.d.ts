@@ -66,6 +66,7 @@ export interface ElectronAPI {
     key: string
   ) => Promise<{ ok: boolean; models: string[]; error?: string }>
   getVersion: () => Promise<string>
+  getConfigPath: () => Promise<string>
   copyText: (text: string) => Promise<boolean>
   saveTextFile: (opts: { defaultName: string; content: string }) => Promise<{ ok: boolean; path?: string }>
   /** Save a CSV snapshot of all key statuses (Excel-friendly, BOM). */

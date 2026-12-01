@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { MimoBillSummary } from '../preload'
 
 const formatTokens = (n: number): string => {
@@ -23,6 +23,8 @@ export function MimoBillPanel(): JSX.Element | null {
   const [importing, setImporting] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+  /** 请求序号：刷新/导入并发时只让最后一次的结果落地（C8）。 */
+  const refreshSeq = useRef(0)
 
   useEffect(() => {
     let alive = true
@@ -46,24 +48,33 @@ export function MimoBillPanel(): JSX.Element | null {
   }, [hasKey])
 
   async function refresh(): Promise<void> {
+    // 序号守卫：连点「刷新」时只让最后一次的结果落地（C8）。
+    const seq = ++refreshSeq.current
     setLoading(true)
     try {
       const data = await window.electronAPI.mimoGetBills()
+      if (seq !== refreshSeq.current) return
       setSummary(data)
+      setError('')
     } catch (err) {
+      if (seq !== refreshSeq.current) return
       setError((err as Error)?.message ?? String(err))
     } finally {
-      setLoading(false)
+      if (seq === refreshSeq.current) setLoading(false)
     }
   }
 
   async function importBills(): Promise<void> {
+    const seq = ++refreshSeq.current
     setImporting(true)
     setMessage('')
     setError('')
     try {
       const data = await window.electronAPI.mimoImportBills(18)
-      setSummary(data)
+      if (seq !== refreshSeq.current) return
+      // 失败返回的是 {ok:false, error} 错误形状，不是账单摘要——先判 ok 再写入，
+      // 否则一次导入失败会把已导入的表格清空。
+      if (data.ok) setSummary(data)
       if (data.ok) {
         const n = data.accounts?.length ?? 0
         const scope = n > 1 ? `（${n} 个控制台账号）` : ''
@@ -79,9 +90,9 @@ export function MimoBillPanel(): JSX.Element | null {
         setError(data.error ?? '导入失败')
       }
     } catch (err) {
-      setError((err as Error)?.message ?? String(err))
+      if (seq === refreshSeq.current) setError((err as Error)?.message ?? String(err))
     } finally {
-      setImporting(false)
+      if (seq === refreshSeq.current) setImporting(false)
     }
   }
 

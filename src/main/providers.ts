@@ -233,12 +233,7 @@ export const PROVIDERS: Provider[] = [
   },
 ]
 
-export function detectProvider(base: string): Provider | undefined {
-  const normalized = base.replace(/\/+$/, '').toLowerCase()
-  return (
-    PROVIDERS.find((p) => {
-      const url = p.baseUrl.replace(/\/+$/, '').toLowerCase()
-      return normalized === url || normalized.startsWith(url + '/')
-    }) ?? PROVIDERS.find((p) => normalized.includes(p.id))
-  )
-}
+// 以前这里有个 detectProvider(base)，做的是「baseUrl 前缀匹配 + id 子串匹配」。
+// 实际没人调用（真正的厂商匹配在 src/main/index.ts 的 matchProviderByBaseUrl 里，
+// 按 hostname 精确匹配），而且 id 子串匹配会把 api.example.com/openaiproxy 之类的
+// 中转站误判成官方，所以直接删掉，免得以后有人贪方便拿它当兜底（C7）。

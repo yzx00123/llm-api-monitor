@@ -96,6 +96,9 @@ export function BailianQuotaPanel(): JSX.Element | null {
       await window.electronAPI.bailianLogout()
       await refreshBailianQuota(true)
       setMessage('已退出百炼控制台登录')
+    } catch (err) {
+      // 退出失败以前连个提示都没有（C15）：busy 会复位，但用户不知道没退成。
+      setMessage('退出登录失败：' + (err instanceof Error ? err.message : String(err)))
     } finally {
       setBusy(false)
     }

@@ -132,16 +132,17 @@ async function readSessionCookie(sess: Session): Promise<string> {
 }
 
 async function clearSessionCookies(sess: Session): Promise<void> {
+  // 登录分区只为这个窗口服务，cookie 全部清掉——包括 account.xiaomi.com 的 SSO
+  // 会话。以前只清 xiaomimimo 平台的 4 个 cookie，残留的 SSO 会把用户直接登回
+  // 老账号（「想连 7001 结果又连到 7002」的真正根因）。
   const cookies = await sess.cookies.get({})
   for (const c of cookies) {
-    const domain = c.domain ?? ''
-    if (COOKIE_NAMES.has(c.name) && domain.includes('xiaomimimo')) {
-      const host = domain.replace(/^\./, '')
-      // Remove every path variant, not just the default path.
-      await sess.cookies.remove(`https://${host}`, c.name)
-      if (c.path && c.path !== '/') {
-        await sess.cookies.remove(`https://${host}${c.path}`, c.name)
-      }
+    const host = (c.domain ?? '').replace(/^\./, '')
+    if (!host) continue
+    // Remove every path variant, not just the default path.
+    await sess.cookies.remove(`https://${host}`, c.name)
+    if (c.path && c.path !== '/') {
+      await sess.cookies.remove(`https://${host}${c.path}`, c.name)
     }
   }
 }
@@ -325,6 +326,29 @@ export async function fetchMimoKeyList(cookie: string): Promise<string[] | null>
 }
 
 /**
+ * 启动时后台补齐老会话的 key 归属（C32）。
+ *
+ * 从 ≤1.5.3 迁过来的会话 keySuffixes 为空：既匹配不上任何卡片，又会在「只有一条
+ * 孤儿会话」时被 checkBalance 当成所有小米 key 的钱包。这里静默拉一次密钥列表，
+ * 拉到了就把尾号补进会话；账号下一个 key 都没有（基本等于登录已失效）就删掉这条
+ * 僵尸会话，别让它继续污染余额归属。
+ *
+ * 网络失败（返回 null）时保持原样：不因为一次超时就丢掉用户的登录态。
+ */
+export async function backfillMimoSessionKeySuffixes(): Promise<void> {
+  const zombies = getMimoSessions().filter((s) => s.keySuffixes.length === 0)
+  for (const sess of zombies) {
+    const list = await fetchMimoKeyList(sess.cookie)
+    if (list === null) continue
+    if (list.length === 0) {
+      removeMimoSession(sess.accountId)
+      continue
+    }
+    saveMimoSession({ ...sess, keySuffixes: list, updatedAt: Date.now() })
+  }
+}
+
+/**
  * 登录窗口专用的独立分区：每次点「连接控制台」都从干净的 cookie 环境开始。
  * 用默认分区的话，上一次登录留下的 SSO cookie 会让小米直接把你登回老账号 ——
  * 用户实测的「想连 7001 的账号，结果又给我连到 7002」就是这么来的。
@@ -359,20 +383,28 @@ export interface MimoConnectResult {
 }
 
 /** 把刚拿到的控制台 cookie 存成一条账号会话（顺便拉一次该账号的 key 尾号列表）。 */
-async function persistSession(cookie: string, boundBy?: string): Promise<MimoSession> {
+async function persistSession(
+  cookie: string,
+  boundBy?: string
+): Promise<{ sess: MimoSession; listKnown: boolean }> {
   const accountId = accountIdFromCookie(cookie)
   const existing = getMimoSessions().find((s) => s.accountId === accountId)
   const list = await fetchMimoKeyList(cookie)
-  const keySuffixes = list && list.length > 0 ? list : (existing?.keySuffixes ?? [])
+  const listKnown = !!list && list.length > 0
+  const keySuffixes = listKnown ? list! : (existing?.keySuffixes ?? [])
+  // boundBy 只在「这次点的 key 确实属于该账号」时才落盘：登错号时留下 boundBy，
+  // 下次点这把 key 会被 findMimoSessionBySuffix 命中这条会话，把登错号翻成成功。
+  // 归属不明（keySuffixes 还是空）时宁可不落，走完整登录刷新列表。
+  const ownsBoundKey = !!boundBy && keySuffixes.includes(boundBy)
   const sess: MimoSession = {
     accountId,
     cookie,
     keySuffixes,
     updatedAt: Date.now(),
-    boundBy: boundBy ?? existing?.boundBy,
+    boundBy: ownsBoundKey ? boundBy : existing?.boundBy,
   }
   saveMimoSession(sess)
-  return sess
+  return { sess, listKnown }
 }
 
 /**
@@ -391,18 +423,31 @@ async function persistSession(cookie: string, boundBy?: string): Promise<MimoSes
  * 那个还会覆盖 boundBy）。
  */
 let loginInFlight: Promise<MimoConnectResult> | null = null
+/** 在飞的那个登录是为哪把 key 发起的（用于区分同一卡片的重复点击 / 不同账号）。 */
+let loginInFlightSuffix: string | undefined
 
 export async function openMimoLoginWindow(
   parent: BrowserWindow | null,
   opts: { keySuffix?: string } = {}
 ): Promise<MimoConnectResult> {
-  if (loginInFlight) return loginInFlight
+  if (loginInFlight) {
+    // 同一把 key 连点：复用同一个登录流程。
+    if ((loginInFlightSuffix ?? '') === (opts.keySuffix ?? '')) return loginInFlight
+    // 不同账号的卡片：登录窗口用的是同一个分区，绝不能让 B 卡拿到 A 卡的登录结果
+    //（那会把 A 账号绑到 B 的卡片上，正是用户抓到的串号）。明确让用户等一等。
+    return {
+      ok: false,
+      error: '另一个小米账号正在登录中：不同账号需要分别登录，请等当前窗口结束再点这张卡片。',
+    }
+  }
   const task = runMimoLogin(parent, opts)
   loginInFlight = task
+  loginInFlightSuffix = opts.keySuffix
   try {
     return await task
   } finally {
     loginInFlight = null
+    loginInFlightSuffix = undefined
   }
 }
 
@@ -412,20 +457,41 @@ async function runMimoLogin(
 ): Promise<MimoConnectResult> {
   const { keySuffix } = opts
 
-  // 这把 key 所属账号已经连过、会话还有效：不用再登录。
+  // 这把 key 所属账号已经连过、会话还有效：确认归属后再免登录返回。
   if (keySuffix) {
     const existing = findMimoSessionBySuffix(keySuffix)
     if (existing) {
       const { status } = await requestBalance(existing.cookie)
       if (status === 200) {
-        return {
-          ok: true,
-          accountId: existing.accountId,
-          keySuffixes: existing.keySuffixes,
-          keyFound: true,
+        // 会话有效 ≠ 名下有这把 key：boundBy 只记录「当时点的是哪把 key」，
+        // 登错号时它会指向并不拥有这把 key 的账号。必须按 keySuffixes 复核，
+        // 否则连错号后重试会被永久短路成成功（余额也显示成错误账号的）。
+        let suffixes = existing.keySuffixes
+        if (suffixes.length === 0) {
+          // 列表为空（当时 /apiKeys 拉取失败）：补拉一次确认归属，别急着开窗。
+          const list = await fetchMimoKeyList(existing.cookie)
+          if (list && list.length > 0) {
+            suffixes = list
+            saveMimoSession({ ...existing, keySuffixes: list, updatedAt: Date.now() })
+          }
         }
+        if (suffixes.includes(keySuffix)) {
+          return {
+            ok: true,
+            accountId: existing.accountId,
+            keySuffixes: suffixes,
+            keyFound: true,
+          }
+        }
+        // suffixes 为空（补拉也失败，归属未知）或确认不含这把 key → 落到下面的
+        // 完整登录流程：让用户能登到这把 key 所属的账号。（若在这里返回
+        // keyFound:false，界面提示「再点一次连接控制台」，再点还是同一个死循环。）
       }
       if (status === 401 || status === 403) removeMimoSession(existing.accountId)
+      else if (status === 0) {
+        // 网络超时/断网（不是会话失效）：别把用户丢进重新登录的流程，会话还好好的。
+        return { ok: false, error: '控制台连接超时，请稍后再点一次（已保存的登录不会丢）' }
+      }
     }
   }
 
@@ -478,9 +544,20 @@ async function runMimoLogin(
       stopTimers()
       closeWindow()
       void persistSession(cookie, keySuffix)
-        .then((sess) => {
-          const keyFound = !keySuffix ? true : sess.keySuffixes.includes(keySuffix)
-          resolve({ ok: true, accountId: sess.accountId, keySuffixes: sess.keySuffixes, keyFound })
+        .then(({ sess, listKnown }) => {
+          // 归属不明（/apiKeys 没拉回来）时不要喊「登错号」：以前回退成空数组，
+          // 界面就弹「登错账号了」，用户再点一次还是同样的结果（B2）。
+          const keyFound = !keySuffix
+            ? true
+            : listKnown
+              ? sess.keySuffixes.includes(keySuffix)
+              : undefined
+          resolve({
+            ok: true,
+            accountId: sess.accountId,
+            keySuffixes: listKnown ? sess.keySuffixes : null,
+            keyFound,
+          })
         })
         .catch((err: unknown) => resolve({ ok: false, error: String(err) }))
     }

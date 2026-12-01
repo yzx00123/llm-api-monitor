@@ -32,6 +32,9 @@ export default function AgentExportModal({ provider, apiKey, label, onClose }: P
   const [model, setModel] = useState('')
   const [customPath, setCustomPath] = useState('')
   const [plan, setPlan] = useState<AgentPlan | null>(null)
+  // 预览结果对应的参数指纹：写入前比对一下，防止「刚改完参数就点写入」时
+  // 预览还是 350ms 前的旧参数（C35）。
+  const [planKey, setPlanKey] = useState('')
   const [previewing, setPreviewing] = useState(false)
   const [writing, setWriting] = useState(false)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -113,9 +116,11 @@ export default function AgentExportModal({ provider, apiKey, label, onClose }: P
     const options = buildOptions()
     if (!options) {
       setPlan(null)
+      setPlanKey('')
       setPreviewing(false)
       return
     }
+    const key = JSON.stringify(options)
     const seq = ++previewSeq.current
     setPreviewing(true)
     const timer = window.setTimeout(() => {
@@ -124,11 +129,13 @@ export default function AgentExportModal({ provider, apiKey, label, onClose }: P
         .then((next) => {
           if (seq !== previewSeq.current) return
           setPlan(next)
+          setPlanKey(key)
           setPreviewing(false)
         })
         .catch((err: unknown) => {
           if (seq !== previewSeq.current) return
           setPlan(null)
+          setPlanKey('')
           setPreviewing(false)
           setNotice({ kind: 'err', text: `预演失败：${err instanceof Error ? err.message : err}` })
         })
@@ -171,6 +178,11 @@ export default function AgentExportModal({ provider, apiKey, label, onClose }: P
   const write = async () => {
     const options = buildOptions()
     if (!options || !plan) return
+    // 参数刚改过、预览还没跟上：这时候写进去的和屏幕上看到的不是一回事（C35）。
+    if (planKey !== JSON.stringify(options)) {
+      flash('err', '参数刚改过，预览还没更新，等预览刷新后再点写入')
+      return
+    }
     setWriting(true)
     setNotice(null)
     try {

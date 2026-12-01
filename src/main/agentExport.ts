@@ -158,6 +158,7 @@ export const AGENT_TARGETS: AgentTargetSpec[] = [
     group: '国内',
     path: '~/.kimi/config.json',
     format: 'json',
+    protocol: 'anthropic',
     writes: 'provider.llm-monitor',
     bins: ['kimi'],
     dirs: ['AppData/Roaming/npm/node_modules/@moonshot-ai/kimi-cli', '~/.kimi/sessions'],
@@ -168,6 +169,7 @@ export const AGENT_TARGETS: AgentTargetSpec[] = [
     group: '国内',
     path: '~/.minimax-code/config.json',
     format: 'json',
+    protocol: 'anthropic',
     writes: 'provider.llm-monitor',
     bins: ['minimax'],
     dirs: ['AppData/Roaming/npm/node_modules/minimax-code', 'AppData/Local/Programs/MiniMax'],
@@ -312,7 +314,9 @@ const ANTHROPIC_COMPAT: Record<string, string> = {
 function expand(pathTemplate: string): string {
   let out = pathTemplate
   if (out.startsWith('~/') || out === '~') out = join(homedir(), out.slice(1))
-  out = out.replace(/%([A-Za-z_]+)%/g, (_m, name: string) => process.env[name.toUpperCase()] ?? '')
+  // 变量不存在时保留 %VAR% 原文，而不是悄悄换成一个空串（C47）：空串会拼出
+  // 「C:\Users\jz\\custom」这种看似有效、其实永远不存在的路径，排查起来更费劲。
+  out = out.replace(/%([A-Za-z_]+)%/g, (m, name: string) => process.env[name.toUpperCase()] ?? m)
   // 'AppData/Roaming/xxx' 这类配置里是相对用户目录写的，统一按 homedir 解析。
   if (!/^[A-Za-z]:[\\/]/.test(out) && !out.startsWith('\\\\') && !out.startsWith('/')) {
     out = join(homedir(), out)
@@ -466,6 +470,12 @@ export interface AgentFilePlan {
   content: string
   /** 预览里怎么高亮 */
   language: 'json' | 'jsonc' | 'toml' | 'yaml' | 'env' | 'text'
+  /**
+   * 回读校验时必须在文件里找到的标记（键名或字符串值）。
+   * 不写就是只校验「能被解析」。加这个是因为 Claude Code / Gemini CLI 写的是
+   * env 而不是 provider 条目，不能一律按 llm-monitor 去找（B12/C33）。
+   */
+  expect?: string[]
 }
 
 export interface AgentPlan {
@@ -522,7 +532,14 @@ function stripJsonComments(input: string): string {
 
 /** OpenClaw 的配置是 JSON5 味的（顶层键不带引号），先规整成能 JSON.parse 的样子。 */
 function normalizeJson5(input: string): string {
-  return input.replace(/^(\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:/gm, '$1"$2":')
+  // 注释要先去掉：JSON5 允许 // 与 /* */，而 JSON.parse 不认（C48）。
+  const noComments = stripJsonComments(input)
+  // 单引号字符串在 JSON5 里合法，这里统一换成双引号（内容里的 " 转义，' 保留）。
+  const singleQuoted = noComments.replace(/(^|[^\\])'((?:[^'\\]|\\.)*)'/g, (_m, pre: string, body: string) => {
+    const escaped = body.replace(/\\'/g, "'").replace(/"/g, '\\"')
+    return `${pre}"${escaped}"`
+  })
+  return singleQuoted.replace(/^(\s*)([A-Za-z_$][A-Za-z0-9_$]*)\s*:/gm, '$1"$2":')
 }
 
 function readJsonFile(file: string, json5 = false): Record<string, any> {
@@ -691,10 +708,17 @@ function upsertJsoncProviderEntry(
   const providerMember = rootMembers.find((m) => raw.slice(m.keyStart, m.keyEnd) === '"provider"')
 
   if (!providerMember) {
-    // 根对象里还没有 provider：在开头补一个
-    const after = raw.slice(rootOpen + 1).replace(/^\s*/, '')
+    // 根对象里还没有 provider：在开头补一个。
+    // 注意根对象的收尾 `}` 必须原样留在最后，否则会拼出 `{ … , }` 这种尾逗号（B12）。
+    const rootClose = raw.lastIndexOf('}')
+    if (rootClose <= rootOpen) return null
+    const inner = raw.slice(rootOpen + 1, rootClose)
     const head = `${raw.slice(0, rootOpen + 1)}\n${indent}"provider": {\n${indent}${indent}${entry}\n${indent}}`
-    return after ? `${head},\n${indent}${after}` : `${head}\n}`
+    const tail = raw.slice(rootClose)
+    if (!inner.trim()) return `${head}\n${tail}`
+    // 把原有成员整段搬到 provider 后面，缩进沿用原文（第一行补一个 indent）。
+    const body = inner.replace(/^\s*\n?/, '').replace(/\s*$/, '')
+    return `${head},\n${indent}${body}\n${tail}`
   }
 
   const providerOpen = providerMember.valueStart
@@ -703,26 +727,38 @@ function upsertJsoncProviderEntry(
   const existing = members.find((m) => raw.slice(m.keyStart, m.keyEnd) === `"${entryKey}"`)
   if (existing) return raw.slice(0, existing.valueStart) + valueText + raw.slice(existing.valueEnd)
 
-  const providerClose = providerMember.valueEnd - 1 // 指向 provider 对象的 '}'
-  let last = providerClose - 1
-  while (last > providerOpen && /\s/.test(raw[last])) last--
-  const comma = raw[last] === '{' || raw[last] === ',' ? '' : ','
   const innerIndent = indent + indent
-  // 逗号要紧跟在最后一个成员后面，否则会出现 "\n  ,\n" 这种难看的排版。
-  return (
-    raw.slice(0, last + 1) +
-    `${comma}\n${innerIndent}${entry}\n${indent}` +
-    raw.slice(providerClose)
-  )
+  const lastMember = members[members.length - 1]
+  if (!lastMember) {
+    // provider 是空对象：直接塞第一个成员，去掉结尾多余空白。
+    const close = providerMember.valueEnd - 1
+    const body = raw.slice(providerOpen + 1, close)
+    const tail = raw.slice(close)
+    return body.trim()
+      ? `${raw.slice(0, providerOpen + 1)}\n${innerIndent}${entry},\n${body.replace(/^\s*\n?/, '')}${tail}`
+      : `${raw.slice(0, providerOpen + 1)}\n${innerIndent}${entry}\n${indent}${tail}`
+  }
+
+  // 插在最后一个成员的值后面（而不是「最后一个非空白字符」后面）。
+  // 后者在「最后一项行尾带 // 注释」时会把逗号插进注释里，注释吞掉逗号 → 坏 JSONC（B12）。
+  let rest = raw.slice(lastMember.valueEnd)
+  // 原文如果已经有尾逗号（JSONC/JSON5 常见），把它挪到我们前面，别留下 `value"  "key"` 这种缺逗号。
+  if (/^\s*,/.test(rest)) rest = rest.replace(/^\s*,/, '')
+  return `${raw.slice(0, lastMember.valueEnd)},\n${innerIndent}${entry}${rest}`
+}
+
+/** shell 双引号字符串转义：反斜杠、双引号、$ 和反引号都能把拼出来的命令搞坏（C46）。 */
+function shellDq(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '\\$').replace(/`/g, '\\`')
 }
 
 function envSnippet(opts: AgentExportOptions): string {
   const model = opts.model?.trim() || ''
   return [
     `# ${opts.providerName ?? 'LLM API Monitor'} · LLM API Monitor 导出`,
-    `export OPENAI_BASE_URL="${opts.baseUrl}"`,
-    `export OPENAI_API_KEY="${opts.apiKey}"`,
-    model ? `export LLM_MODEL="${model}"` : '',
+    `export OPENAI_BASE_URL="${shellDq(opts.baseUrl)}"`,
+    `export OPENAI_API_KEY="${shellDq(opts.apiKey)}"`,
+    model ? `export LLM_MODEL="${shellDq(model)}"` : '',
   ]
     .filter(Boolean)
     .join('\n')
@@ -847,7 +883,11 @@ function planDsh(opts: AgentExportOptions): AgentPlan {
       cdoc.setIn(['refs', DSH_ENV], opts.apiKey)
       credsContent = cdoc.toString()
     } else {
-      credsContent = `version: 1\nrefs:\n  ${DSH_ENV}: ${opts.apiKey}\n`
+      // 也走 YAML 序列化：裸模板拼接时，密钥里只要含 ": "、#、引号或换行就会生成
+      // 非法 YAML，DSH 直接读不出凭据（B11）。
+      const cdoc = parseDocument('version: 1\nrefs: {}\n')
+      cdoc.setIn(['refs', DSH_ENV], opts.apiKey)
+      credsContent = cdoc.toString()
     }
 
     return {
@@ -928,7 +968,16 @@ export function planAgentExport(opts: AgentExportOptions): AgentPlan {
         models: mimocodeModels(opts.model),
       }
       const raw = existsSync(path) ? readFileSync(path, 'utf-8') : ''
-      const surgical = raw ? upsertJsoncProviderEntry(raw, PROVIDER_KEY, JSON.stringify(entry)) : null
+      let surgical = raw ? upsertJsoncProviderEntry(raw, PROVIDER_KEY, JSON.stringify(entry)) : null
+      // 写盘前自检：surgical 结果必须是合法 JSONC，否则宁可回退（洗掉注释）也不能
+      // 写出一个解析不了的文件——以前是先写盘、后校验，坏了才报「已放弃写入」（B12）。
+      if (surgical) {
+        try {
+          JSON.parse(stripJsonComments(surgical))
+        } catch {
+          surgical = null
+        }
+      }
       let content: string
       if (surgical) {
         content = surgical.endsWith('\n') ? surgical : `${surgical}\n`
@@ -943,7 +992,7 @@ export function planAgentExport(opts: AgentExportOptions): AgentPlan {
         target: opts.target,
         path,
         manual: false,
-        files: [{ path, content, language: 'jsonc' }],
+        files: [{ path, content, language: 'jsonc', expect: [PROVIDER_KEY] }],
       }
     }
 
@@ -965,7 +1014,7 @@ export function planAgentExport(opts: AgentExportOptions): AgentPlan {
         target: opts.target,
         path,
         manual: false,
-        files: [{ path, content: jsonContent(data), language: 'json' }],
+        files: [{ path, content: jsonContent(data), language: 'json', expect: [PROVIDER_KEY] }],
       }
     }
 
@@ -1049,12 +1098,19 @@ export function planAgentExport(opts: AgentExportOptions): AgentPlan {
           data.provider[PROVIDER_KEY] = providerBlock(opts)
         }
     }
+    // Claude Code / Gemini CLI 写的是 env，不是 provider 条目，校验时按实际写的键找。
+    const expectKeys =
+      opts.target === 'claudeCode'
+        ? ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL']
+        : opts.target === 'gemini'
+          ? ['GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL']
+          : [PROVIDER_KEY]
     return {
       ok: true,
       target: opts.target,
       path,
       manual: false,
-      files: [{ path, content: jsonContent(data), language: 'json' }],
+      files: [{ path, content: jsonContent(data), language: 'json', expect: expectKeys }],
     }
   } catch (err) {
     return {
@@ -1068,16 +1124,43 @@ export function planAgentExport(opts: AgentExportOptions): AgentPlan {
   }
 }
 
-/** 第一次改别人的配置前留一份备份。 */
-function backupConfigOnce(targetPath: string): void {
+/**
+ * 改动别人的配置前留一份备份。
+ *
+ * 每次都刷新 `.llm-monitor.bak`（＝本次写入前的样子，写完觉得不对可以立刻还原）；
+ * 另外只有在第一次时才留 `.llm-monitor.bak.orig`（用户最原始的配置）。以前只备份
+ * 第一次，后续再次导出会直接覆盖用户中间的手工改动且没有任何副本（C34）。
+ */
+function backupConfigBeforeWrite(targetPath: string): void {
   try {
     if (!existsSync(targetPath)) return
     const bak = `${targetPath}.llm-monitor.bak`
-    if (existsSync(bak)) return
+    const orig = `${bak}.orig`
+    if (!existsSync(orig)) {
+      try {
+        copyFileSync(targetPath, orig)
+      } catch {
+        /* 原始副本失败不影响主备份 */
+      }
+    }
     copyFileSync(targetPath, bak)
   } catch {
     /* 备份失败不阻断写入 */
   }
+}
+
+/** 深度找 JSON 里是否出现某个标记（键名或字符串值）——回读校验用。 */
+function jsonContainsMarker(value: unknown, marker: string, depth = 0): boolean {
+  if (depth > 8) return false
+  if (typeof value === 'string') return value.includes(marker)
+  if (Array.isArray(value)) return value.some((v) => jsonContainsMarker(v, marker, depth + 1))
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k.includes(marker)) return true
+      if (jsonContainsMarker(v, marker, depth + 1)) return true
+    }
+  }
+  return false
 }
 
 /** 回读校验：确认写入的文件能被解析、且真的带上了我们的配置。 */
@@ -1086,14 +1169,25 @@ export function verifyAgentConfig(plan: AgentPlan): { ok: boolean; error?: strin
     if (!existsSync(file.path)) return { ok: false, error: `写入后找不到文件：${file.path}` }
     const text = readFileSync(file.path, 'utf-8')
     try {
-      if (file.language === 'json') {
-        JSON.parse(text)
-      } else if (file.language === 'jsonc') {
-        JSON.parse(stripJsonComments(text))
+      const expect = file.expect ?? []
+      if (file.language === 'json' || file.language === 'jsonc') {
+        // 以前只验证「能被 JSON.parse」：文件是合法 JSON、但我们的配置段根本
+        // 没写进去（写错路径/被别的工具覆盖）也会报成功（C33）。
+        const parsed: unknown = JSON.parse(
+          file.language === 'jsonc' ? stripJsonComments(text) : text
+        )
+        for (const marker of expect) {
+          if (!jsonContainsMarker(parsed, marker)) {
+            return { ok: false, error: `写入后没找到配置项：${marker}` }
+          }
+        }
       } else if (file.language === 'yaml') {
         const doc = parseDocument(text)
         const errs = doc.errors
         if (errs.length > 0) return { ok: false, error: `YAML 校验失败：${errs[0].message}` }
+        for (const marker of expect) {
+          if (!text.includes(marker)) return { ok: false, error: `写入后没找到配置项：${marker}` }
+        }
       } else if (file.language === 'toml') {
         if (!text.includes('[model_providers.llm-monitor]')) {
           return { ok: false, error: 'TOML 写入后没找到 [model_providers.llm-monitor]' }
@@ -1119,7 +1213,7 @@ export function applyAgentExport(opts: AgentExportOptions): {
   try {
     for (const file of plan.files) {
       mkdirSync(dirname(file.path), { recursive: true })
-      backupConfigOnce(file.path)
+      backupConfigBeforeWrite(file.path)
       writeFileSync(file.path, file.content, 'utf-8')
     }
   } catch (err) {

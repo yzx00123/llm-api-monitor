@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import type { Provider } from '../preload'
 
 interface Props {
@@ -50,9 +50,22 @@ export default function ProviderManager({ providers, onProvidersChange, onBack }
   const customProviders = providers.filter((p) => p.category === 'custom')
   const builtInProviders = providers.filter((p) => p.category !== 'custom')
 
+  // 提示条 3.5 秒后自动消失。定时器存在 ref 里，组件卸载时清掉，
+  // 免得不小心 setState 到已卸载的组件上（C10）。
+  const flashTimer = useRef<number | null>(null)
+  useEffect(() => {
+    return () => {
+      if (flashTimer.current !== null) window.clearTimeout(flashTimer.current)
+    }
+  }, [])
+
   const flash = useCallback((m: string) => {
     setMsg(m)
-    setTimeout(() => setMsg(''), 3500)
+    if (flashTimer.current !== null) window.clearTimeout(flashTimer.current)
+    flashTimer.current = window.setTimeout(() => {
+      flashTimer.current = null
+      setMsg('')
+    }, 3500)
   }, [])
 
   const openCreate = useCallback(() => {
@@ -172,6 +185,11 @@ export default function ProviderManager({ providers, onProvidersChange, onBack }
 
       if (editingId) {
         await window.electronAPI.updateCustomProvider(editingId, payload)
+        // 编辑页的 API Key 输入框以前被静默忽略（只有新增分支才写 key），
+        // 用户填了却不生效。addApiKey 按字符串去重，重复填不会产生重复条目。
+        if (form.apiKey.trim()) {
+          await window.electronAPI.addApiKey(payload.id, [form.apiKey.trim()])
+        }
       } else {
         await window.electronAPI.addCustomProvider(payload)
         if (form.apiKey.trim()) {

@@ -339,36 +339,44 @@ export function buildUsageReport(days: number): UsageReport {
     }
   }
 
-  const buckets = new Map<string, UsageSample[]>()
+  // 多个 MiMo 控制台账号各有各的累计值：必须按账号分开做「当天末值 − 前一天末值」
+  // 的差分，再把各账号同一天的增量相加。以前把所有账号的样本当成一条序列，账号间
+  // 交错采样会被算成一天暴涨、切回时又出现负数被钳成 0（A6/G2）。
+  const series = new Map<string, UsageSample[]>()
   for (const sample of samples) {
-    const dk = dateKey(sample.t)
-    const bucket = buckets.get(dk)
-    if (bucket) bucket.push(sample)
-    else buckets.set(dk, [sample])
+    const key = sample.accountId ?? ''
+    const rows = series.get(key)
+    if (rows) rows.push(sample)
+    else series.set(key, [sample])
   }
 
   const perDay = new Map<string, { tokens: number; cost: number }>()
-  let baseline: UsageSample | null = null
-  for (const dk of [...buckets.keys()].sort()) {
-    const bucket = buckets.get(dk)!
-    bucket.sort((a, b) => a.t - b.t)
-    const last = bucket[bucket.length - 1]
-    if (baseline) {
-      const tokens = last.totalToken - baseline.totalToken
-      const cost = last.totalCost - baseline.totalCost
-      perDay.set(dk, {
-        tokens: tokens > 0 ? tokens : 0,
-        cost: cost > 0 ? cost : 0,
-      })
-    } else {
-      // 第一天没有前一天参照：用当天自身的增量，保证当场就能看到数字。
-      const first = bucket[0]
-      perDay.set(dk, {
-        tokens: Math.max(0, last.totalToken - first.totalToken),
-        cost: Math.max(0, last.totalCost - first.totalCost),
-      })
+  const latestBySeries = new Map<string, UsageSample>()
+  for (const [seriesKey, seriesRows] of series) {
+    const rows = [...seriesRows].sort((a, b) => a.t - b.t)
+    latestBySeries.set(seriesKey, rows[rows.length - 1])
+
+    const buckets = new Map<string, UsageSample[]>()
+    for (const sample of rows) {
+      const bucket = buckets.get(dateKey(sample.t))
+      if (bucket) bucket.push(sample)
+      else buckets.set(dateKey(sample.t), [sample])
     }
-    baseline = last
+
+    let baseline: UsageSample | null = null
+    for (const dk of [...buckets.keys()].sort()) {
+      const bucket = buckets.get(dk)!.slice().sort((a, b) => a.t - b.t)
+      const last = bucket[bucket.length - 1]
+      // 第一天没有前一天参照：用当天自身的增量，保证当场就能看到数字。
+      const from = baseline ?? bucket[0]
+      const tokens = last.totalToken - from.totalToken
+      const cost = last.totalCost - from.totalCost
+      const acc = perDay.get(dk) ?? { tokens: 0, cost: 0 }
+      acc.tokens += tokens > 0 ? tokens : 0
+      acc.cost += cost > 0 ? cost : 0
+      perDay.set(dk, acc)
+      baseline = last
+    }
   }
 
   const today = startOfToday()
@@ -390,19 +398,44 @@ export function buildUsageReport(days: number): UsageReport {
     }
   }
 
-  const latest = samples[samples.length - 1]
+  // 控制台的累计/本月口径是「账号级」的，多账号要把各账号最新读数相加。
+  const totals = { totalToken: 0, totalCost: 0, monthCost: 0, lastSampleAt: 0 }
+  for (const latest of latestBySeries.values()) {
+    totals.totalToken += latest.totalToken
+    totals.totalCost += latest.totalCost
+    totals.monthCost += latest.monthCost
+    if (latest.t > totals.lastSampleAt) totals.lastSampleAt = latest.t
+  }
+  // 本月花费：控制台读数只在「最近一次采样仍在当月」时才可信（C4）。
+  // 跨月后还没重新采样的话，latest.monthCost 还是上个月的数字，会和按月差分的
+  // monthToken 对不上；这时退回用本月的按日增量求和，口径与 monthToken 一致。
+  const monthStartMs = firstOfMonth.getTime()
+  const consoleFresh =
+    latestBySeries.size > 0 && [...latestBySeries.values()].every((l) => l.t >= monthStartMs)
+  let monthCost = 0
+  if (consoleFresh) {
+    monthCost = totals.monthCost
+  } else {
+    for (const [dk, row] of perDay) {
+      const [y, m] = dk.split('-').map(Number)
+      if (y === firstOfMonth.getFullYear() && m === firstOfMonth.getMonth() + 1) {
+        monthCost += row.cost
+      }
+    }
+    monthCost = roundMoney(monthCost)
+  }
   const todayRow = perDay.get(dateKey(today))
 
   return {
     available: true,
     days: windowDays,
-    totalToken: latest.totalToken,
+    totalToken: totals.totalToken,
     monthToken: monthTokens,
     todayToken: todayRow?.tokens ?? 0,
     todayCost: roundMoney(todayRow?.cost ?? 0),
-    monthCost: latest.monthCost,
-    totalCost: latest.totalCost,
-    lastSampleAt: latest.t,
+    monthCost,
+    totalCost: totals.totalCost,
+    lastSampleAt: totals.lastSampleAt,
   }
 }
 
@@ -514,7 +547,7 @@ function csvCell(value: string | number): string {
   return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
 }
 
-/** 账单 CSV（宽表 + token 用量两段），带 BOM 以便 Excel 直接打开。 */
+/** 账单 CSV（宽表 + token 用量两段）。BOM 由调用方（写文件那侧）统一加，别加两次（C2）。 */
 export function buildReportCsv(days: number, currency?: string): string {
   const report = buildDailyReport(days, currency)
   const usage = buildUsageReport(days)
@@ -536,7 +569,8 @@ export function buildReportCsv(days: number, currency?: string): string {
   }
   // 合计行必须和上面的明细窗口对齐：以前用 totals.all（全部历史），表里明明只有
   // 最近 30 天的行，合计却是几年的总额，一眼就看得出对不上。
-  const windowTotal = roundMoney(report.days.reduce((sum, day) => sum + day.total, 0))
+  // 合计按「各厂商列相加」得出，保证 Excel 里横着加和竖着加是同一个数（C5）。
+  const windowTotal = roundMoney(report.providerTotals.reduce((sum, p) => sum + p.amount, 0))
   rows.push(
     ['合计', windowTotal, ...report.providerTotals.map((p) => p.amount)]
       .map(csvCell)
@@ -556,5 +590,5 @@ export function buildReportCsv(days: number, currency?: string): string {
     )
   }
 
-  return '\uFEFF' + rows.join('\r\n') + '\r\n'
+  return rows.join('\r\n') + '\r\n'
 }

@@ -76,55 +76,60 @@ export default function KeyManager({ providers, keys, labels, onKeysChange }: Pr
 
     setDetecting(true)
     setMsg('正在智能识别密钥归属厂商...')
+    // detectKey 是 IPC，可能 reject（主进程异常/超时）。以前没有 catch：
+    // 一失败 setDetecting(false) 永远走不到，按钮永久卡在「识别中...」。
+    try {
+      const results = await Promise.all(
+        lines.map(async (line) => {
+          const formatDetected = detectProviderFromKey(line, providers)
+          const key = line.includes('|') ? line.split('|')[1].trim() : line.trim()
 
-    const results = await Promise.all(
-      lines.map(async (line) => {
-        const formatDetected = detectProviderFromKey(line, providers)
-        const key = line.includes('|') ? line.split('|')[1].trim() : line.trim()
+          if (formatDetected) return { providerId: formatDetected, key }
+          if (bulkProvider) return { providerId: bulkProvider, key }
 
-        if (formatDetected) return { providerId: formatDetected, key }
-        if (bulkProvider) return { providerId: bulkProvider, key }
+          const apiDetected = await window.electronAPI.detectKey(key)
+          return { providerId: apiDetected, key }
+        })
+      )
 
-        const apiDetected = await window.electronAPI.detectKey(key)
-        return { providerId: apiDetected, key }
-      })
-    )
-
-    setDetecting(false)
-
-    // Only count keys that are actually NEW this round — the summary used to
-    // count every loaded key, so importing 1 key next to an existing one
-    // reported "已识别 2 个密钥".
-    const added: Record<string, string[]> = {}
-    for (const { providerId, key } of results) {
-      if (providerId) {
-        if (!newKeys[providerId]) newKeys[providerId] = []
-        if (!newKeys[providerId].includes(key)) {
-          newKeys[providerId].push(key)
-          if (!added[providerId]) added[providerId] = []
-          added[providerId].push(key)
+      // Only count keys that are actually NEW this round — the summary used to
+      // count every loaded key, so importing 1 key next to an existing one
+      // reported "已识别 2 个密钥".
+      const added: Record<string, string[]> = {}
+      for (const { providerId, key } of results) {
+        if (providerId) {
+          if (!newKeys[providerId]) newKeys[providerId] = []
+          if (!newKeys[providerId].includes(key)) {
+            newKeys[providerId].push(key)
+            if (!added[providerId]) added[providerId] = []
+            added[providerId].push(key)
+          }
+        } else {
+          failedKeys.push(key)
         }
-      } else {
-        failedKeys.push(key)
       }
+
+      await onKeysChange(newKeys)
+
+      const count = Object.values(added).reduce((sum, ks) => sum + ks.length, 0)
+      const detail = Object.entries(added)
+        .map(([pid, ks]) => `${providers.find((x) => x.id === pid)?.name ?? pid} ${ks.length} 个`)
+        .join('，')
+
+      let summary = count > 0 ? `已识别 ${count} 个密钥（${detail}）` : '没有新增密钥（可能已存在）'
+      if (failedKeys.length > 0) {
+        summary += summary ? '；' : ''
+        summary += `${failedKeys.length} 个未识别，请手动指定`
+        setUnknownKeys(failedKeys.map((k) => ({ key: k, providerId: '' })))
+      }
+
+      flash(summary, 8000)
+      setBulkText('')
+    } catch (err) {
+      flash('识别失败：' + (err instanceof Error ? err.message : String(err)))
+    } finally {
+      setDetecting(false)
     }
-
-    await onKeysChange(newKeys)
-
-    const count = Object.values(added).reduce((sum, ks) => sum + ks.length, 0)
-    const detail = Object.entries(added)
-      .map(([pid, ks]) => `${providers.find((x) => x.id === pid)?.name ?? pid} ${ks.length} 个`)
-      .join('，')
-
-    let summary = count > 0 ? `已识别 ${count} 个密钥（${detail}）` : '没有新增密钥（可能已存在）'
-    if (failedKeys.length > 0) {
-      summary += summary ? '；' : ''
-      summary += `${failedKeys.length} 个未识别，请手动指定`
-      setUnknownKeys(failedKeys.map((k) => ({ key: k, providerId: '' })))
-    }
-
-    flash(summary, 8000)
-    setBulkText('')
   }, [bulkText, bulkProvider, providers, keys, onKeysChange, flash])
 
   const confirmUnknownKeys = useCallback(async () => {
@@ -327,9 +332,10 @@ export default function KeyManager({ providers, keys, labels, onKeysChange }: Pr
                           <button
                             className="key-chip-copy"
                             onClick={() => {
+                              // 走统一的 flash：直接 setMsg + 裸 setTimeout 会给上一次
+                              // 消息的定时器留下「提前清空新提示」的机会（C9）。
                               void window.electronAPI.copyText(k)
-                              setMsg('已复制密钥')
-                              setTimeout(() => setMsg(''), 1500)
+                              flash('已复制密钥', 1500)
                             }}
                             title="复制完整密钥"
                           >

@@ -1,5 +1,27 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import type { IpcRendererEvent } from 'electron'
 import type { AgentExportOptions } from '../main/agentExport'
+
+/**
+ * 订阅主进程推送，返回只摘掉自己那个 listener 的取消函数。
+ *
+ * 以前三个 on* 都用 `removeAllListeners(channel)`：只要页面里还有第二个订阅者
+ * （或同一个 App 里两处订阅同一频道），其中任意一处 cleanup 就会把别处的监听一起
+ * 干掉，之后再也不刷新（C36）。
+ */
+function onPush<T>(
+  channel: string,
+  map: (args: unknown[]) => T,
+  callback: (value: T) => void
+): () => void {
+  const listener = (_event: IpcRendererEvent, ...args: unknown[]): void => {
+    callback(map(args))
+  }
+  ipcRenderer.on(channel, listener)
+  return () => {
+    ipcRenderer.removeListener(channel, listener)
+  }
+}
 
 contextBridge.exposeInMainWorld('electronAPI', {
   getProviders: () => ipcRenderer.invoke('monitor:getProviders'),
@@ -41,6 +63,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listModels: (providerId: string, key: string) =>
     ipcRenderer.invoke('monitor:listModels', providerId, key),
   getVersion: () => ipcRenderer.invoke('app:getVersion'),
+  getConfigPath: () => ipcRenderer.invoke('app:getConfigPath'),
   copyText: (text: string) => ipcRenderer.invoke('app:copyText', text),
   saveTextFile: (opts: { defaultName: string; content: string }) =>
     ipcRenderer.invoke('app:saveTextFile', opts),
@@ -57,24 +80,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   previewAgentConfig: (opts: AgentExportOptions) =>
     ipcRenderer.invoke('app:previewAgentConfig', opts),
   writeAgentConfig: (opts: AgentExportOptions) => ipcRenderer.invoke('app:writeAgentConfig', opts),
-  onStatusUpdate: (callback: (statuses: Record<string, unknown>) => void) => {
-    ipcRenderer.on('monitor:statusUpdate', (_event, statuses) => callback(statuses))
-    return () => {
-      ipcRenderer.removeAllListeners('monitor:statusUpdate')
-    }
-  },
+  onStatusUpdate: (callback: (statuses: Record<string, unknown>) => void) =>
+    onPush('monitor:statusUpdate', (args) => args[0] as Record<string, unknown>, callback),
   // 监测开关的真实状态（托盘里点开始/停止、主进程自动恢复都会推过来）
-  onMonitoringState: (callback: (state: { monitoring: boolean }) => void) => {
-    ipcRenderer.on('monitor:state', (_event, state) => callback(state))
-    return () => {
-      ipcRenderer.removeAllListeners('monitor:state')
-    }
-  },
+  onMonitoringState: (callback: (state: { monitoring: boolean }) => void) =>
+    onPush('monitor:state', (args) => args[0] as { monitoring: boolean }, callback),
   // 文件导入时主进程可能自动新建自定义供应商，通知界面重新拉供应商列表
-  onProvidersChanged: (callback: (createdIds: string[]) => void) => {
-    ipcRenderer.on('providers:changed', (_event, createdIds) => callback(createdIds ?? []))
-    return () => {
-      ipcRenderer.removeAllListeners('providers:changed')
-    }
-  },
+  onProvidersChanged: (callback: (createdIds: string[]) => void) =>
+    onPush('providers:changed', (args) => (args[0] ?? []) as string[], callback),
 })

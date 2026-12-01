@@ -120,6 +120,7 @@ export default function Settings({
 }: Props) {
   const [section, setSection] = useState<SectionId>('general')
   const [version, setVersion] = useState('')
+  const [configPath, setConfigPath] = useState('')
   const [exporting, setExporting] = useState(false)
   const [exportMsg, setExportMsg] = useState('')
   const [extra, setExtra] = useState({
@@ -135,6 +136,7 @@ export default function Settings({
 
   useEffect(() => {
     window.electronAPI.getVersion().then(setVersion).catch(() => setVersion(''))
+    window.electronAPI.getConfigPath().then(setConfigPath).catch(() => setConfigPath(''))
     window.electronAPI
       .getSettings()
       .then((s) =>
@@ -149,8 +151,13 @@ export default function Settings({
   }, [])
 
   const patchExtra = (u: Partial<typeof extra>) => {
+    // 乐观更新：失败要回滚并告诉用户，否则开关看着打开了其实没存进配置（C16）。
+    const prev = extra
     setExtra((p) => ({ ...p, ...u }))
-    void window.electronAPI.updateSettings(u)
+    void window.electronAPI.updateSettings(u).catch((err: unknown) => {
+      setExtra(prev)
+      setExportMsg('设置保存失败：' + (err instanceof Error ? err.message : String(err)))
+    })
   }
 
   const handleExportCsv = async () => {
@@ -168,6 +175,11 @@ export default function Settings({
 
   const handleGithub = useCallback(() => {
     window.open('https://github.com/yzx00123/llm-api-monitor', '_blank')
+  }, [])
+
+  // 「更新日志」以前和 GitHub 按钮共用同一个地址，点进去是仓库首页而不是更新说明（C17）。
+  const handleChangelog = useCallback(() => {
+    window.open('https://github.com/yzx00123/llm-api-monitor/releases', '_blank')
   }, [])
 
   return (
@@ -255,7 +267,7 @@ export default function Settings({
                   </div>
                 </Row>
                 <Row label="配置存储位置" hint="密钥仅保存在本机">
-                  <code className="set-path">%APPDATA%\Electron\llm-monitor-config.json</code>
+                  <code className="set-path">{configPath || '%APPDATA%\llm-api-monitor\llm-monitor-config.json'}</code>
                 </Row>
               </div>
             </>
@@ -501,7 +513,7 @@ export default function Settings({
                   <button className="btn-secondary set-chip" onClick={handleGithub}>
                     GitHub
                   </button>
-                  <button className="btn-secondary set-chip" onClick={handleGithub}>
+                  <button className="btn-secondary set-chip" onClick={handleChangelog}>
                     更新日志
                   </button>
                 </div>

@@ -57,6 +57,14 @@ export default function LatencyTest({ providers, keys, keyLabels, onBack, embedd
     Array<{ id: number; model: string; latencyMs: number; ok: boolean; at: string; error?: string }>
   >([])
   const seqRef = useRef(0)
+  // 「设置已保存」提示的自动消失计时器（C20）
+  const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (savedTimer.current !== null) window.clearTimeout(savedTimer.current)
+    },
+    [],
+  )
 
   // Model catalog
   const [apiModels, setApiModels] = useState<string[]>([])
@@ -179,7 +187,12 @@ export default function LatencyTest({ providers, keys, keyLabels, onBack, embedd
         probeModel: probeModel.trim(),
       })
       setSavedAt(Date.now())
-      setTimeout(() => setSavedAt(null), 3000)
+      // 「已保存」提示 3 秒后消失；计时器挂 ref 上，卸载/连点时清掉旧的（C20）。
+      if (savedTimer.current !== null) window.clearTimeout(savedTimer.current)
+      savedTimer.current = window.setTimeout(() => {
+        savedTimer.current = null
+        setSavedAt(null)
+      }, 3000)
     } finally {
       setSaving(false)
     }
@@ -484,7 +497,8 @@ export default function LatencyTest({ providers, keys, keyLabels, onBack, embedd
             <div className={`latency-result ${result.ok ? 'ok' : 'fail'}`}>
               <div className="latency-result-head">
                 <span className={`latency-big ${result.ok ? latencyClass(result.latencyMs) : 'bad'}`}>
-                  {formatMs(result.latencyMs)}
+                  {/* 失败时没有可信的延迟数字，以前显示「0 ms」像是极快（C12）。 */}
+                  {result.ok ? formatMs(result.latencyMs) : '—'}
                 </span>
                 <span className={`latency-badge ${result.ok ? 'ok' : 'fail'}`}>
                   {result.ok
@@ -513,7 +527,7 @@ export default function LatencyTest({ providers, keys, keyLabels, onBack, embedd
                 {history.map((h) => (
                   <li key={h.id} className={h.ok ? 'ok' : 'fail'}>
                     <span className={`lh-ms ${h.ok ? latencyClass(h.latencyMs) : 'bad'}`}>
-                      {formatMs(h.latencyMs)}
+                      {h.ok ? formatMs(h.latencyMs) : '—'}
                     </span>
                     <span className="lh-model">{h.model}</span>
                     <span className="lh-time">{h.at}</span>
